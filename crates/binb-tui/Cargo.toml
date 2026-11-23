@@ -1,0 +1,26 @@
+[package]
+name = "binb-tui"
+description = "Interactive step-by-step x86 / x86-64 debugger TUI (ratatui)"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "binb-tui"
+path = "src/main.rs"
+
+[dependencies]
+binb-linux.workspace = true
+binb-mem.workspace = true
+binb-x86.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+unicode-width = "0.2"
+# README screenshot / GIF capture (`--screenshot`, `--screenshot-gif`).
+image = { version = "0.25", default-features = false, features = ["png"] }
+gif = "0.13"
+font8x8 = "0.3"

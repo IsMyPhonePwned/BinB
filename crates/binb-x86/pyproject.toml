@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "binb-x86"
+description = "Instruction-accurate x86 / x86-64 interpreter (BinB)"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.9"
+# Guest memory objects come from binb_mem; both must be built from the same
+# sources with the same toolchain (checked at import time).
+dependencies = ["binb-mem==0.1.0"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+dynamic = ["version"]
+
+[tool.maturin]
+features = ["python", "pyo3/extension-module"]
+python-source = "python"
+module-name = "binb_x86._binb_x86"

@@ -1,0 +1,19 @@
+[package]
+name = "binb-mem"
+description = "Sparse paged guest memory with x86-style page permissions"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+log.workspace = true
+thiserror.workspace = true
+pyo3 = { workspace = true, optional = true }
+
+[features]
+# C ABI shared with other BinB Python extensions (no Python dependency).
+capi = []
+# The `binb_mem` Python extension module (built with maturin, see pyproject.toml).
+python = ["capi", "dep:pyo3"]

@@ -1,0 +1,15 @@
+# x86-64: jmp/call/pop → write(1, msg, len) → exit(0)
+# Load with: cargo run -p binb-tui -- --file crates/binb-tui/examples/hello64.hex
+
+eb 1b                   # jmp get
+5e                      # pop rsi
+bf 01 00 00 00          # mov edi, 1
+ba 16 00 00 00          # mov edx, 22
+b8 01 00 00 00          # mov eax, 1   ; SYS_write
+0f 05                   # syscall
+31 ff                   # xor edi, edi
+b8 3c 00 00 00          # mov eax, 60  ; SYS_exit
+0f 05                   # syscall
+e8 e0 ff ff ff          # call back
+# message:
+48 65 6c 6c 6f 20 66 72 6f 6d 20 73 68 65 6c 6c 63 6f 64 65 21 0a

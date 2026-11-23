@@ -1,0 +1,9 @@
+# Minimal: xor eax,eax ; inc rax ; ... leave rax=42 ; exit
+# cargo run -p binb-tui -- --file crates/binb-tui/examples/exit_rax.asm.hex
+
+\x48\x31\xc0            # xor rax, rax
+\x48\xff\xc0            # inc rax   (repeat-ish via mov)
+\xb8\x2a\x00\x00\x00    # mov eax, 42
+\x48\x89\xc7            # mov rdi, rax
+\xb8\x3c\x00\x00\x00    # mov eax, 60
+\x0f\x05                # syscall  exit(42)
