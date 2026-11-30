@@ -144,6 +144,8 @@ pub enum Access {
 pub enum FaultKind {
     NotMapped,
     Protection,
+    /// MTE tag check failed (logical address vs allocation tag).
+    TagCheck,
 }
 
 /// A page fault: the first faulting byte address, the access type and why.
@@ -164,6 +166,7 @@ impl fmt::Display for Fault {
         let why = match self.kind {
             FaultKind::NotMapped => "unmapped",
             FaultKind::Protection => "protection",
+            FaultKind::TagCheck => "tag-check",
         };
         write!(f, "{why} {what} fault at {:#x}", self.addr)
     }
@@ -239,6 +242,11 @@ pub struct Memory {
     /// Debug watchpoint: log writes to this address range (start, end).
     pub write_watchpoint: Option<(u64, u64)>,
     pub current_rip: u64,
+    /// MTE allocation tags keyed by 16-byte granule base (`addr & !0xF`).
+    /// Value is a 4-bit tag in the low nibble.
+    tags: HashMap<u64, u8>,
+    /// When true, tagged loads/stores must match (used by arm64 when MTE enabled).
+    pub mte_checks: bool,
 }
 
 impl Clone for Memory {
@@ -250,6 +258,8 @@ impl Clone for Memory {
             recording: AtomicBool::new(self.recording.load(Ordering::Relaxed)),
             write_watchpoint: self.write_watchpoint,
             current_rip: self.current_rip,
+            tags: self.tags.clone(),
+            mte_checks: self.mte_checks,
         }
     }
 }
@@ -275,6 +285,45 @@ impl Memory {
             recording: AtomicBool::new(false),
             write_watchpoint: None,
             current_rip: 0,
+            tags: HashMap::new(),
+            mte_checks: false,
+        }
+    }
+
+    /// Strip TBI/MTE top-byte and align to a 16-byte granule.
+    #[inline]
+    pub fn tag_granule(addr: u64) -> u64 {
+        (addr & 0x00FF_FFFF_FFFF_FFFF) & !0xF
+    }
+
+    /// Set the 4-bit allocation tag for the 16-byte granule containing `addr`.
+    pub fn set_tag(&mut self, addr: u64, tag: u8) {
+        self.tags.insert(Self::tag_granule(addr), tag & 0xF);
+    }
+
+    pub fn get_tag(&self, addr: u64) -> Option<u8> {
+        self.tags.get(&Self::tag_granule(addr)).copied()
+    }
+
+    /// Logical tag from bits [59:56] of a TBI/MTE pointer.
+    #[inline]
+    pub fn logical_tag(addr: u64) -> u8 {
+        ((addr >> 56) & 0xF) as u8
+    }
+
+    /// Check MTE tag if `mte_checks` is on. Returns `FaultKind::TagCheck` on mismatch.
+    pub fn check_tag(&self, addr: u64) -> Result<(), Fault> {
+        if !self.mte_checks {
+            return Ok(());
+        }
+        let logical = Self::logical_tag(addr);
+        match self.get_tag(addr) {
+            Some(alloc) if alloc == logical => Ok(()),
+            Some(_) | None => Err(Fault {
+                addr,
+                access: Access::Read,
+                kind: FaultKind::TagCheck,
+            }),
         }
     }
 

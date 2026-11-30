@@ -1,0 +1,23 @@
+[package]
+name = "binb-arm64"
+description = "Instruction-accurate AArch64 / AArch32 user-mode interpreter"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+binb-mem.workspace = true
+rustc_apfloat.workspace = true
+serde.workspace = true
+log.workspace = true
+pyo3 = { workspace = true, optional = true }
+
+[features]
+# C ABI shared with other BinB Python extensions (no Python dependency).
+capi = []
+# The `binb_arm64` Python extension module (built with maturin).
+python = ["dep:pyo3", "capi", "binb-mem/capi"]
+
+[dev-dependencies]

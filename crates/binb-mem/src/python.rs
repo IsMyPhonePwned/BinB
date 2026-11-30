@@ -43,6 +43,7 @@ fn fault_err(py: Python<'_>, f: Fault) -> PyErr {
         match f.kind {
             FaultKind::NotMapped => "not-mapped",
             FaultKind::Protection => "protection",
+            FaultKind::TagCheck => "tag-check",
         },
     );
     e

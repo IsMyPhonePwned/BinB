@@ -8,6 +8,7 @@ WebAssembly so it can run inside a web UI.
 | --- | --- | --- |
 | [`binb-mem`](crates/binb-mem) | sparse paged guest memory from elfbrowser (R/W/X, access log, dirty-code tracking) | `binb_mem` |
 | [`binb-x86`](crates/binb-x86) | the interpreter: integer ISA, SSE through SSE4.2, x87/MMX, with a deterministic software FPU | `binb_x86` (uses `binb_mem.Memory`) |
+| [`binb-arm64`](crates/binb-arm64) | AArch64 interpreter: integer/bitfield/cond, LSE atomics, scalar FP (`rustc_apfloat`) + NEON | `binb_arm64` (uses `binb_mem.Memory`) |
 | [`binb-linux`](crates/binb-linux) | Linux user-mode stub: `read`/`write`/`open`/`close`/`brk`/`mmap`/`mprotect`/`exit` | `binb_linux` |
 | [`binb-tui`](crates/binb-tui) | ratatui stepper: registers, flags, disassembly, memory, per-instruction verbose trace | — |
 
@@ -35,9 +36,11 @@ cargo build --target wasm32-unknown-unknown        # core crates build for wasm
 uv venv .venv && source .venv/bin/activate && pip install maturin
 (cd crates/binb-mem && maturin develop --release)
 (cd crates/binb-x86 && maturin develop --release)
+(cd crates/binb-arm64 && maturin develop --release)
 (cd crates/binb-linux && maturin develop --release)
 python -m unittest discover -s crates/binb-mem/python/tests
 python -m unittest discover -s crates/binb-x86/python/tests
+python -m unittest discover -s crates/binb-arm64/python/tests
 python -m unittest discover -s crates/binb-linux/python/tests
 ```
 
@@ -86,9 +89,13 @@ cargo run -p binb-x86 --example run_shellcode
 
 cargo run -p binb-x86 --example run_shellcode -- --32
 cargo run -p binb-x86 --example run_shellcode -- 4831ff b83c000000 0f05
+
+# AArch64: mov x0,#0 ; mov x8,#93 ; svc #0
+cargo run -p binb-arm64 --example run_shellcode
+# syscall nr=93 a0=0 after 3 instructions
 ```
 
-Same blob under the shared [`binb-linux`](crates/binb-linux) stub (`SyscallStub`):
+Same x86 blob under the shared [`binb-linux`](crates/binb-linux) stub (`SyscallStub`):
 
 ```sh
 cargo run -p binb-linux --example run_shellcode
@@ -139,6 +146,13 @@ while True:
     if result.kind == "exit":
         break
 print(bytes(stub.stdout).decode(), end="")
+```
+
+### Python (`binb_arm64`)
+
+```sh
+python crates/binb-arm64/python/examples/hello_syscall.py
+python crates/binb-arm64/python/examples/lse_atomics.py
 ```
 
 ## License

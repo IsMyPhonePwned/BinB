@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/binb-mem",
     "crates/binb-x86",
+    "crates/binb-arm64",
     "crates/binb-linux",
     "crates/binb-tui",
 ]
@@ -18,6 +19,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 binb-mem = { path = "crates/binb-mem" }
 binb-x86 = { path = "crates/binb-x86" }
+binb-arm64 = { path = "crates/binb-arm64" }
 binb-tui = { path = "crates/binb-tui" }
 binb-linux = { path = "crates/binb-linux" }
 binb-difftest = { path = "crates/binb-difftest" }
