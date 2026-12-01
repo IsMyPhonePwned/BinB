@@ -98,49 +98,60 @@ fn event_loop(terminal: &mut DefaultTerminal, machine: &mut Machine, max_steps: 
 /// Print a line-oriented verbose trace to stdout (no TUI).
 pub fn run_verbose(mut machine: Machine, max_steps: u64) {
     println!(
-        "=== binb-tui verbose ({}-bit, max {max_steps} steps) ===",
-        machine.mode.bitness()
+        "=== binb-tui verbose ({}, max {max_steps} steps) ===",
+        machine.arch.name()
     );
     for _ in 0..max_steps {
         if machine.halt != Halt::Running {
             break;
         }
-        let rip = machine.cpu.rip;
-        let before = crate::machine::Snapshot::from_cpu(&machine.cpu);
+        let pc = machine.pc();
+        let before = machine.snapshot_public();
         let halt = machine.step_one();
 
-        let bytes: String = machine.last_bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+        let bytes: String = machine
+            .last_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         println!(
-            "[{:>6}] {rip:#x}: {:<18} {}",
-            machine.cpu.icount, bytes, machine.last_insn
+            "[{:>6}] {pc:#x}: {:<18} {}",
+            machine.icount(),
+            bytes,
+            machine.last_insn
         );
 
-        let names = machine.gpr_names();
+        let names = machine.reg_names();
         let mut diffs = Vec::new();
         for (i, name) in names.iter().enumerate() {
-            if machine.cpu.gpr[i] != before.gpr[i] {
-                match machine.mode {
-                    binb_x86::Mode::Bits64 => {
-                        diffs.push(format!("{name}: {:#x} → {:#x}", before.gpr[i], machine.cpu.gpr[i]));
-                    }
-                    binb_x86::Mode::Bits32 => {
-                        diffs.push(format!(
-                            "{name}: {:#x} → {:#x}",
-                            before.gpr[i] as u32, machine.cpu.gpr[i] as u32
-                        ));
-                    }
+            let now = machine.reg(i);
+            if i < before.n_regs && now != before.regs[i] {
+                if machine.bitness() == 64 {
+                    diffs.push(format!("{name}: {:#x} → {:#x}", before.regs[i], now));
+                } else {
+                    diffs.push(format!(
+                        "{name}: {:#x} → {:#x}",
+                        before.regs[i] as u32, now as u32
+                    ));
                 }
             }
         }
-        if machine.cpu.rflags != before.rflags {
+        if machine.flags_word() != before.flags {
             let flags: String = machine
                 .flag_bits()
                 .iter()
                 .filter(|(_, on, ch)| *on || *ch)
-                .map(|(n, on, ch)| format!("{n}={}{}", if *on { 1 } else { 0 }, if *ch { "*" } else { "" }))
+                .map(|(n, on, ch)| {
+                    format!("{n}={}{}", if *on { 1 } else { 0 }, if *ch { "*" } else { "" })
+                })
                 .collect::<Vec<_>>()
                 .join(" ");
-            diffs.push(format!("flags: {flags} (rflags={:08x})", machine.cpu.rflags));
+            diffs.push(format!(
+                "flags: {flags} ({}={:08x})",
+                machine.arch.flags_name(),
+                machine.flags_word()
+            ));
         }
         if !diffs.is_empty() {
             println!("         Δ {}", diffs.join(", "));
@@ -150,7 +161,11 @@ pub fn run_verbose(mut machine: Machine, max_steps: u64) {
             break;
         }
     }
-    println!("--- halt: {:?} after {} instructions ---", machine.halt, machine.cpu.icount);
+    println!(
+        "--- halt: {:?} after {} instructions ---",
+        machine.halt,
+        machine.icount()
+    );
     if !machine.linux.stdout.is_empty() {
         print!("{}", String::from_utf8_lossy(&machine.linux.stdout));
     }

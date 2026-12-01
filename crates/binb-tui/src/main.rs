@@ -1,6 +1,7 @@
 //! Interactive BinB stepper: ratatui TUI or `--verbose` text trace.
 
 mod app;
+mod arch;
 mod load;
 mod machine;
 mod screenshot;
@@ -10,24 +11,29 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use binb_x86::Mode;
+use arch::Arch;
 use load::{load_hex_args, load_path, load_stdin, BlobFormat, LoadedBlob};
 use machine::{Machine, MachineOptions};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "binb-tui",
-    about = "Step through x86 / x86-64 shellcode with registers, flags, and memory",
+    about = "Step through x86 / arm64 shellcode with registers, flags, and memory",
     after_help = "Examples:\n  \
         binb-tui\n  \
+        binb-tui --arch arm64\n  \
         binb-tui --file shellcode.bin\n  \
-        binb-tui --file payload.hex --hex\n  \
+        binb-tui --arch arm64 --file payload.hex --hex\n  \
         binb-tui --rwx --entry 0x10 --file stage.bin\n  \
         cat blob.bin | binb-tui --file -\n  \
         binb-tui --verbose -- 31c0 90 f4"
 )]
 struct Args {
-    /// Emulate as 32-bit (i386) instead of x86-64.
+    /// Guest architecture: x86-64 (default), i386, or arm64.
+    #[arg(long, default_value = "x86-64", value_name = "ARCH")]
+    arch: String,
+
+    /// Emulate as 32-bit (i386) instead of x86-64 (shorthand for `--arch i386`).
     #[arg(long = "32")]
     bits32: bool,
 
@@ -93,7 +99,7 @@ fn parse_u64_arg(s: &str) -> Result<u64, String> {
     }
 }
 
-fn load_blob(args: &Args) -> Result<LoadedBlob, String> {
+fn load_blob(args: &Args, arch: Arch) -> Result<LoadedBlob, String> {
     let format = if args.hex {
         BlobFormat::Hex
     } else if args.raw {
@@ -111,13 +117,26 @@ fn load_blob(args: &Args) -> Result<LoadedBlob, String> {
     } else if !args.code.is_empty() {
         load_hex_args(&args.code)
     } else {
-        let mode = if args.bits32 { Mode::Bits32 } else { Mode::Bits64 };
         Ok(LoadedBlob {
-            bytes: Machine::default_shellcode(mode),
+            bytes: Machine::default_shellcode(arch),
             source: "<demo>".into(),
             format: "demo",
         })
     }
+}
+
+fn resolve_arch(args: &Args) -> Result<Arch, String> {
+    if args.bits32 {
+        if args.arch != "x86-64" && args.arch != "x86_64" {
+            // Explicit --arch wins unless it conflicts.
+            let a: Arch = args.arch.parse()?;
+            if a != Arch::X86_32 {
+                return Err("--32 selects i386; omit --arch or use --arch i386".into());
+            }
+        }
+        return Ok(Arch::X86_32);
+    }
+    args.arch.parse()
 }
 
 fn main() {
@@ -127,8 +146,11 @@ fn main() {
         std::process::exit(2);
     }
 
-    let mode = if args.bits32 { Mode::Bits32 } else { Mode::Bits64 };
-    let loaded = load_blob(&args).unwrap_or_else(|e| {
+    let arch = resolve_arch(&args).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let loaded = load_blob(&args, arch).unwrap_or_else(|e| {
         eprintln!("load error: {e}");
         std::process::exit(2);
     });
@@ -154,10 +176,10 @@ fn main() {
     };
 
     eprintln!(
-        "binb-tui: {} — {} bytes, {}-bit, entry +{:#x}{}",
+        "binb-tui: {} — {} bytes, {}, entry +{:#x}{}",
         options.source,
         loaded.bytes.len(),
-        mode.bitness(),
+        arch.name(),
         args.entry,
         if args.rwx { ", RWX" } else { "" }
     );
@@ -168,7 +190,7 @@ fn main() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let mut machine = Machine::with_options(
-                mode,
+                arch,
                 &loaded.bytes,
                 MachineOptions {
                     entry_offset: args.entry,
@@ -187,7 +209,7 @@ fn main() {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let mut machine = Machine::with_options(mode, &loaded.bytes, options);
+            let mut machine = Machine::with_options(arch, &loaded.bytes, options);
             if let Err(e) = screenshot::write_gif(&mut machine, path, args.screenshot_gif_frames, 35)
             {
                 eprintln!("screenshot-gif error: {e}");
@@ -198,7 +220,7 @@ fn main() {
         return;
     }
 
-    let machine = Machine::with_options(mode, &loaded.bytes, options);
+    let machine = Machine::with_options(arch, &loaded.bytes, options);
     if args.verbose {
         app::run_verbose(machine, args.max_steps);
     } else if let Err(e) = app::run_tui(machine, args.max_steps) {

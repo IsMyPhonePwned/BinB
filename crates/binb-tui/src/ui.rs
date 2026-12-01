@@ -242,9 +242,10 @@ fn draw_header(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
         ),
     };
 
-    let rip = match machine.mode {
-        binb_x86::Mode::Bits64 => format!("{:#018x}", machine.cpu.rip),
-        binb_x86::Mode::Bits32 => format!("{:#010x}", machine.cpu.rip as u32),
+    let rip = if machine.bitness() == 64 {
+        format!("{:#018x}", machine.pc())
+    } else {
+        format!("{:#010x}", machine.pc() as u32)
     };
 
     let pulse = ui.pulsing();
@@ -273,18 +274,18 @@ fn draw_header(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
             Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" {}-bit ", machine.mode.bitness()),
+            format!(" {} ", machine.arch.name()),
             Style::default().fg(ACCENT).bg(Color::Rgb(30, 40, 55)),
         ),
         Span::raw(" "),
         halt_span,
         Span::raw("  "),
-        Span::styled("RIP ", Style::default().fg(MUTED)),
+        Span::styled(format!("{} ", machine.arch.pc_name()), Style::default().fg(MUTED)),
         Span::styled(rip, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         Span::raw("  "),
         Span::styled("retired ", Style::default().fg(MUTED)),
         Span::styled(
-            format!("{}", machine.cpu.icount),
+            format!("{}", machine.icount()),
             Style::default().fg(OK).add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
@@ -519,7 +520,7 @@ fn draw_disasm(frame: &mut Frame, area: Rect, machine: &mut Machine, ui: &UiStat
     } else {
         detail.push(Line::from(Span::styled(" no instruction at RIP", Style::default().fg(BAD))));
     }
-    frame.render_widget(Paragraph::new(detail).block(panel("insn @ RIP", focused)), chunks[1]);
+    frame.render_widget(Paragraph::new(detail).block(panel("insn @ PC", focused)), chunks[1]);
 }
 
 fn bit_bar(val: u64, width: usize) -> String {
@@ -545,14 +546,14 @@ fn bit_bar(val: u64, width: usize) -> String {
 }
 
 fn draw_regs(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
-    let names = machine.gpr_names();
+    let names = machine.reg_names();
     let pulse = ui.pulsing();
     let mut lines: Vec<Line> = Vec::new();
 
     for (i, name) in names.iter().enumerate() {
-        let val = machine.cpu.gpr[i];
-        let prev = machine.last.gpr[i];
-        let changed = machine.changed_gpr[i];
+        let val = machine.reg(i);
+        let prev = machine.last.regs[i];
+        let changed = machine.changed_regs[i];
         let bar = bit_bar(val, 8);
 
         let (name_style, val_style) = if changed && pulse {
@@ -571,9 +572,10 @@ fn draw_regs(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
             (Style::default().fg(ACCENT), Style::default().fg(Color::White))
         };
 
-        let val_txt = match machine.mode {
-            binb_x86::Mode::Bits64 => format!("{val:016x}"),
-            binb_x86::Mode::Bits32 => format!("{:08x}", val as u32),
+        let val_txt = if machine.bitness() == 64 {
+            format!("{val:016x}")
+        } else {
+            format!("{:08x}", val as u32)
         };
 
         let mut spans = vec![
@@ -582,9 +584,10 @@ fn draw_regs(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
             Span::styled(format!(" {bar}"), Style::default().fg(if changed { CHANGE_BG } else { MUTED })),
         ];
         if changed {
-            let delta = match machine.mode {
-                binb_x86::Mode::Bits64 => format!(" <-{prev:x}"),
-                binb_x86::Mode::Bits32 => format!(" <-{:x}", prev as u32),
+            let delta = if machine.bitness() == 64 {
+                format!(" <-{prev:x}")
+            } else {
+                format!(" <-{:x}", prev as u32)
             };
             spans.push(Span::styled(fit(&delta, 18), Style::default().fg(ACCENT2)));
         }
@@ -608,25 +611,27 @@ fn draw_regs(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
         flag_spans.push(Span::styled(format!("{text} "), style));
     }
     lines.push(Line::from(flag_spans));
-    lines.push(Line::from(vec![
-        Span::styled("rflags ", Style::default().fg(MUTED)),
+    let mut flag_word = vec![
+        Span::styled(format!("{} ", machine.arch.flags_name()), Style::default().fg(MUTED)),
         Span::styled(
-            format!("{:08x}", machine.cpu.rflags),
+            format!("{:08x}", machine.flags_word()),
             if machine.changed_flags {
                 Style::default().fg(WARN).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
             },
         ),
-        Span::styled("  mxcsr ", Style::default().fg(MUTED)),
-        Span::styled(format!("{:08x}", machine.cpu.mxcsr), Style::default().fg(Color::White)),
-    ]));
+    ];
+    if let Some(mxcsr) = machine.mxcsr() {
+        flag_word.push(Span::styled("  mxcsr ", Style::default().fg(MUTED)));
+        flag_word.push(Span::styled(format!("{mxcsr:08x}"), Style::default().fg(Color::White)));
+    }
+    lines.push(Line::from(flag_word));
 
-    // XMM as mini colour strips — fixed 2 hex chars per byte, gutter after byte 7.
-    for i in 0..4 {
-        let v = machine.cpu.xmm[i];
+    // Vector regs as mini colour strips — fixed 2 hex chars per byte, gutter after byte 7.
+    for (label, v) in machine.vector_preview(4) {
         let bytes = v.to_le_bytes();
-        let mut spans = vec![Span::styled(format!("xmm{i} "), Style::default().fg(MUTED))];
+        let mut spans = vec![Span::styled(format!("{label:<4} "), Style::default().fg(MUTED))];
         for (bi, b) in bytes.iter().enumerate() {
             if bi == 8 {
                 spans.push(Span::styled(" ", Style::default().fg(MUTED)));
@@ -643,7 +648,7 @@ fn draw_regs(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
     }
 
     frame.render_widget(
-        Paragraph::new(lines).block(panel("registers", machine.changed_gpr.iter().any(|&c| c) || machine.changed_flags)),
+        Paragraph::new(lines).block(panel("registers", machine.changed_regs.iter().any(|&c| c) || machine.changed_flags)),
         area,
     );
 }
@@ -690,8 +695,8 @@ fn draw_memory(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
                     Style::default().fg(MUTED),
                 ))
                 .title_bottom(Line::from(vec![
-                    Span::styled(" ■RIP ", Style::default().fg(RIP_FG).bg(RIP_BG)),
-                    Span::styled(" ■SP ", Style::default().fg(Color::White).bg(RSP_BG)),
+                    Span::styled(format!(" ■{} ", machine.arch.pc_name()), Style::default().fg(RIP_FG).bg(RIP_BG)),
+                    Span::styled(format!(" ■{} ", machine.arch.sp_name().to_ascii_uppercase()), Style::default().fg(Color::White).bg(RSP_BG)),
                     Span::styled(" ◆code-ptr ", Style::default().fg(ACCENT2)),
                     Span::styled(" ↑↓ scroll ", Style::default().fg(MUTED)),
                 ])),
@@ -746,8 +751,8 @@ fn region_strip(machine: &Machine) -> Line<'static> {
         } else {
             "MEM"
         };
-        let rip_here = machine.cpu.rip >= start && machine.cpu.rip < start + len;
-        let sp_here = machine.cpu.sp() >= start && machine.cpu.sp() < start + len;
+        let rip_here = machine.pc() >= start && machine.pc() < start + len;
+        let sp_here = machine.sp() >= start && machine.sp() < start + len;
         let mut label = format!(" {kind}:{perms} ");
         if rip_here {
             label.push_str("◀RIP ");
@@ -773,7 +778,7 @@ fn region_strip(machine: &Machine) -> Line<'static> {
 fn stack_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'static>> {
     // Columns (ASCII-only markers so widths stay stable):
     // M(1) ADDR(10+1) VALUE(16|8) LABEL(14) NOTE
-    let ptr = machine.mode.ptr_size();
+    let ptr = machine.ptr_size();
     let val_w = if ptr == 8 { 16 } else { 8 };
     let mut lines = vec![Line::from(vec![
         Span::styled(" ", Style::default().fg(MUTED)),
@@ -784,7 +789,7 @@ fn stack_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'s
     ])];
 
     let words = machine.stack_words(rows.saturating_sub(1).max(3), ui.mem_scroll);
-    let sp = machine.cpu.sp();
+    let sp = machine.sp();
     for w in words {
         let at_sp = w.addr == sp;
         let hex = match w.value {
@@ -859,7 +864,7 @@ fn hex_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'sta
         // Full mapped code image (blob + pad), scrollable — not capped at 512.
         MemView::Code => (CODE_BASE, machine.code_mapped.max(0x1000) as usize),
         MemView::Data => {
-            let sp = machine.cpu.sp().saturating_sub(64);
+            let sp = machine.sp().saturating_sub(64);
             (sp, 256usize)
         }
         _ => (CODE_BASE, 64),
@@ -868,10 +873,10 @@ fn hex_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'sta
     let start = base.saturating_add(scroll_bytes as u64);
     let len = visible.min(total.saturating_sub(scroll_bytes));
 
-    let rip = machine.cpu.rip;
+    let rip = machine.pc();
     let rip_end = rip + machine.last_bytes.len().max(1) as u64;
-    let sp = machine.cpu.sp();
-    let ptr = machine.mode.ptr_size() as u64;
+    let sp = machine.sp();
+    let ptr = machine.ptr_size() as u64;
 
     // Header: address + 16 byte indices with mid gutter + ascii
     let mut header = vec![Span::styled(format!("{:<12}", "address"), Style::default().fg(MUTED))];
@@ -936,10 +941,10 @@ fn maps_view_lines(machine: &Machine) -> Vec<Line<'static>> {
         if start >= STACK_TOP - STACK_SIZE {
             notes.push("stack");
         }
-        if machine.cpu.rip >= start && machine.cpu.rip < start + len {
+        if machine.pc() >= start && machine.pc() < start + len {
             notes.push("<RIP");
         }
-        if machine.cpu.sp() >= start && machine.cpu.sp() < start + len {
+        if machine.sp() >= start && machine.sp() < start + len {
             notes.push("<SP");
         }
         lines.push(Line::from(vec![

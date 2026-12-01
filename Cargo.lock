@@ -142,6 +142,7 @@ dependencies = [
 name = "binb-tui"
 version = "0.1.0"
 dependencies = [
+ "binb-arm64",
  "binb-linux",
  "binb-mem",
  "binb-x86",

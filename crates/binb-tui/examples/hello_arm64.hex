@@ -1,0 +1,13 @@
+# AArch64: write(1, msg, len) ; exit(0)
+# msg at +0x20; ADR x1 patched for delta 0x1c from the ADR insn
+20 00 80 d2             # mov  x0, #1
+e1 00 00 10             # adr  x1, #0x1c
+c2 02 80 d2             # movz x2, #22   ; len("Hello from shellcode!\n")
+08 08 80 d2             # mov  x8, #64   ; SYS_write
+01 00 00 d4             # svc  #0
+00 00 80 d2             # mov  x0, #0
+a8 0b 80 d2             # mov  x8, #93   ; SYS_exit
+01 00 00 d4             # svc  #0
+# "Hello from shellcode!\n"
+48 65 6c 6c 6f 20 66 72 6f 6d 20 73 68 65 6c 6c
+63 6f 64 65 21 0a

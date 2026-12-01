@@ -69,6 +69,23 @@ fn disasm_insn(insn: u32, pc: u64) -> String {
         let name = match opc { 0 => "br", 1 => "blr", 2 => "ret", _ => "?" };
         return format!("{} x{}", name, rn);
     }
+    // ADR / ADRP
+    if bits(insn, 28, 24) == 0b10000 {
+        let rd = bits(insn, 4, 0);
+        let immlo = bits(insn, 30, 29) as u64;
+        let immhi = bits(insn, 23, 5) as u64;
+        let imm = (immhi << 2) | immlo;
+        let op = bit(insn, 31);
+        if op == 0 {
+            let offset = sign_extend(imm, 21);
+            let target = pc.wrapping_add(offset);
+            return format!("adr x{}, {:#x}", rd, target);
+        } else {
+            let offset = sign_extend(imm, 21) << 12;
+            let target = (pc & !0xFFF).wrapping_add(offset);
+            return format!("adrp x{}, {:#x}", rd, target);
+        }
+    }
     if bits(insn, 28, 23) == 0b100101 {
         let sf = bit(insn, 31);
         let opc = bits(insn, 30, 29);

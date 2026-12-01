@@ -10,7 +10,7 @@ WebAssembly so it can run inside a web UI.
 | [`binb-x86`](crates/binb-x86) | the interpreter: integer ISA, SSE through SSE4.2, x87/MMX, with a deterministic software FPU | `binb_x86` (uses `binb_mem.Memory`) |
 | [`binb-arm64`](crates/binb-arm64) | AArch64 interpreter: integer/bitfield/cond, LSE atomics, scalar FP (`rustc_apfloat`) + NEON | `binb_arm64` (uses `binb_mem.Memory`) |
 | [`binb-linux`](crates/binb-linux) | Linux user-mode stub: `read`/`write`/`open`/`close`/`brk`/`mmap`/`mprotect`/`exit` | `binb_linux` |
-| [`binb-tui`](crates/binb-tui) | ratatui stepper: registers, flags, disassembly, memory, per-instruction verbose trace | — |
+| [`binb-tui`](crates/binb-tui) | ratatui stepper (x86 / arm64): registers, flags, disassembly, memory, verbose trace | — |
 
 ![BinB TUI stepping hello64 shellcode](docs/assets/binb-tui.gif)
 
@@ -51,9 +51,15 @@ python -m unittest discover -s crates/binb-linux/python/tests
 ```sh
 # demo blob (hello + exit) — opens the ratatui UI
 cargo run -p binb-tui
+cargo run -p binb-tui -- --arch arm64
 
 # hex file with comments / spaces
 cargo run -p binb-tui -- --file crates/binb-tui/examples/hello64.hex
+cargo run -p binb-tui -- --arch arm64 --file crates/binb-tui/examples/hello_arm64.hex
+
+# longer TUI demos (`a` ≈240ms/insn): long ≈5 min, longer ≈10 min
+cargo run -p binb-tui -- --file crates/binb-tui/examples/long_x86_64.hex
+cargo run -p binb-tui -- --arch arm64 --file crates/binb-tui/examples/longer_arm64.hex
 
 # self-modifying / staged shellcode (RWX image + non-zero entry)
 cargo run -p binb-tui -- --rwx --entry 0x20 --file stage.bin
