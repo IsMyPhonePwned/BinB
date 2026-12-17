@@ -1,0 +1,20 @@
+# AArch64: write 4×u64 pattern to stack, read them back into x0, exit(0)
+# cargo run -p binb-tui -- --arch arm64 --file crates/binb-tui/examples/memops_arm64.hex
+
+ff 83 00 d1             # sub  sp, sp, #32
+40 05 80 d2             # movz x0, #42
+e0 03 00 f9             # str  x0, [sp]
+20 02 80 d2             # movz x0, #17
+e0 07 00 f9             # str  x0, [sp, #8]
+60 0c 80 d2             # movz x0, #99
+e0 0b 00 f9             # str  x0, [sp, #16]
+60 00 80 d2             # movz x0, #3
+e0 0f 00 f9             # str  x0, [sp, #24]
+e0 03 40 f9             # ldr  x0, [sp]
+e0 07 40 f9             # ldr  x0, [sp, #8]
+e0 0b 40 f9             # ldr  x0, [sp, #16]
+e0 0f 40 f9             # ldr  x0, [sp, #24]
+ff 83 00 91             # add  sp, sp, #32
+00 00 80 d2             # mov  x0, #0
+a8 0b 80 d2             # movz x8, #93
+01 00 00 d4             # svc  #0

@@ -6,6 +6,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+autoexamples = false
 
 [dependencies]
 binb-mem.workspace = true
@@ -19,5 +20,17 @@ pyo3 = { workspace = true, optional = true }
 capi = []
 # The `binb_arm64` Python extension module (built with maturin).
 python = ["dep:pyo3", "capi", "binb-mem/capi"]
+
+[[example]]
+name = "arm64_run_shellcode"
+path = "examples/run_shellcode.rs"
+
+[[example]]
+name = "arm64_disasm"
+path = "examples/disasm.rs"
+
+[[example]]
+name = "arm64_lse_atomics"
+path = "examples/lse_atomics.rs"
 
 [dev-dependencies]

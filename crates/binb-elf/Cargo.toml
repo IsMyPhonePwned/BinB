@@ -1,0 +1,20 @@
+[package]
+name = "binb-elf"
+description = "ELF loader: PT_LOAD mapping, PT_INTERP resolution, Linux argv/envp/auxv stack"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+binb-mem.workspace = true
+goblin.workspace = true
+log.workspace = true
+thiserror.workspace = true
+pyo3 = { workspace = true, optional = true }
+
+[features]
+# The `binb_elf` Python extension (maturin). Needs Memory C API.
+python = ["dep:pyo3", "binb-mem/capi"]

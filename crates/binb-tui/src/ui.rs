@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Gauge, LineGauge, Paragraph, Sparkline, T
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::machine::{DumpByte, FlowKind, Halt, Machine, CODE_BASE, STACK_SIZE, STACK_TOP};
+use crate::machine::{DumpByte, FlowKind, Halt, Machine, MemAccessTint, CODE_BASE};
 
 /// Pad / truncate to a fixed *terminal* column width (handles wide glyphs).
 fn fit(s: &str, width: usize) -> String {
@@ -58,10 +58,26 @@ const RIP_BG: Color = Color::Rgb(255, 220, 90);
 const RIP_FG: Color = Color::Rgb(20, 20, 20);
 const CHANGE_BG: Color = Color::Rgb(255, 120, 200);
 const CHANGE_FG: Color = Color::Rgb(20, 10, 30);
+/// Mem-access sparkline palette (quiet → hot), distinct from register-churn pink.
+const MEM_SPARK: Color = Color::Rgb(70, 210, 170);
+const MEM_SPARK_QUIET: Color = Color::Rgb(40, 100, 90);
+const MEM_SPARK_LOW: Color = Color::Rgb(55, 160, 145);
+const MEM_SPARK_MID: Color = Color::Rgb(90, 220, 175);
+const MEM_SPARK_HIGH: Color = Color::Rgb(200, 230, 100);
+const MEM_SPARK_HOT: Color = Color::Rgb(255, 170, 70);
 const ZERO: Color = Color::Rgb(60, 68, 85);
 const BYTE: Color = Color::Rgb(140, 200, 255);
 const RSP_BG: Color = Color::Rgb(60, 140, 255);
 const INSN_BG: Color = Color::Rgb(40, 55, 40);
+// Timeless / QIRA-style memory access tints (elfbrowser mem-byte-read/write).
+const MEM_READ_FG: Color = Color::Rgb(183, 164, 46);
+const MEM_READ_BG: Color = Color::Rgb(55, 50, 18);
+const MEM_WRITE_FG: Color = Color::Rgb(254, 240, 138);
+const MEM_WRITE_BG: Color = Color::Rgb(72, 62, 22);
+const MEM_RW_FG: Color = Color::Rgb(251, 146, 60);
+const MEM_RW_BG: Color = Color::Rgb(80, 42, 22);
+const MEM_PRIOR_W_FG: Color = Color::Rgb(170, 145, 55);
+const MEM_PRIOR_W_BG: Color = Color::Rgb(38, 34, 16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemView {
@@ -69,6 +85,8 @@ pub enum MemView {
     Stack,
     Data,
     Maps,
+    Elf,
+    Vfs,
 }
 
 impl MemView {
@@ -77,7 +95,9 @@ impl MemView {
             Self::Code => Self::Stack,
             Self::Stack => Self::Data,
             Self::Data => Self::Maps,
-            Self::Maps => Self::Code,
+            Self::Maps => Self::Elf,
+            Self::Elf => Self::Vfs,
+            Self::Vfs => Self::Code,
         }
     }
 
@@ -87,6 +107,8 @@ impl MemView {
             Self::Stack => 1,
             Self::Data => 2,
             Self::Maps => 3,
+            Self::Elf => 4,
+            Self::Vfs => 5,
         }
     }
 
@@ -94,8 +116,10 @@ impl MemView {
         match self {
             Self::Code => "code",
             Self::Stack => "stack words",
-            Self::Data => "near RSP",
+            Self::Data => "all memory",
             Self::Maps => "maps",
+            Self::Elf => "elf",
+            Self::Vfs => "vfs",
         }
     }
 }
@@ -138,6 +162,10 @@ pub struct UiState {
     /// When set, auto-step every N ticks.
     pub auto_step: bool,
     pub flash_until: u64,
+    /// Line buffer while [`Halt::NeedsStdin`] prompts for guest input.
+    pub stdin_line: String,
+    /// When set, capturing a goto-address hex string (`G`).
+    pub goto_line: Option<String>,
 }
 
 impl Default for UiState {
@@ -151,6 +179,8 @@ impl Default for UiState {
             tick: 0,
             auto_step: false,
             flash_until: 0,
+            stdin_line: String::new(),
+            goto_line: None,
         }
     }
 }
@@ -185,6 +215,37 @@ impl UiState {
             }
         }
     }
+
+    /// Scroll the hex/"all memory" view so `addr` is near the top (row-aligned).
+    pub fn goto_addr(&mut self, machine: &Machine, addr: u64) -> bool {
+        let Some(flat) = machine.addr_to_flat(addr) else {
+            return false;
+        };
+        self.mem_view = MemView::Data;
+        self.mem_scroll = flat / 16;
+        self.focus = Focus::Mem;
+        true
+    }
+
+    /// Jump hex view to the start of the previous/next mapped segment (`dir` = ±1).
+    pub fn jump_segment(&mut self, machine: &Machine, dir: i32) {
+        let segs = machine.mapped_segments();
+        if segs.is_empty() {
+            return;
+        }
+        let cur_addr = machine
+            .flat_to_addr(self.mem_scroll.saturating_mul(16))
+            .unwrap_or(segs[0].0);
+        let idx = machine.segment_index_of(cur_addr).unwrap_or(0);
+        let next = if dir >= 0 {
+            (idx + 1) % segs.len()
+        } else if idx == 0 {
+            segs.len() - 1
+        } else {
+            idx - 1
+        };
+        let _ = self.goto_addr(machine, segs[next].0);
+    }
 }
 
 fn panel(title: impl Into<String>, hot: bool) -> Block<'static> {
@@ -203,8 +264,9 @@ pub fn draw(frame: &mut Frame, machine: &mut Machine, ui: &UiState) {
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
-            Constraint::Length(2),
+            Constraint::Length(5),
+            // mem + Δregs stacked (+ timeline when timeless)
+            Constraint::Length(3),
             Constraint::Min(14),
             Constraint::Length(6),
             Constraint::Length(1),
@@ -240,6 +302,34 @@ fn draw_header(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
             " ⏱ BUDGET ",
             Style::default().fg(Color::Black).bg(WARN).add_modifier(Modifier::BOLD),
         ),
+        Halt::NeedsStdin(n) => Span::styled(
+            format!(" ◌ STDIN {n} "),
+            Style::default().fg(Color::Black).bg(ACCENT2).add_modifier(Modifier::BOLD),
+        ),
+    };
+    let timeless_span = if machine.trace.enabled || !machine.trace.is_empty() {
+        let cur = machine.trace_view_index().unwrap_or(0);
+        let n = machine.trace.len().max(1);
+        let mode = if !machine.trace.enabled {
+            "OFF"
+        } else if machine.trace_at_tip() {
+            "REC"
+        } else {
+            "SEEK"
+        };
+        let (fg, bg) = if mode == "SEEK" {
+            (Color::Black, Color::Rgb(255, 200, 80))
+        } else if mode == "REC" {
+            (Color::Black, Color::Rgb(255, 180, 60))
+        } else {
+            (MUTED, Color::Rgb(40, 44, 55))
+        };
+        Span::styled(
+            format!(" {mode} {cur}/{} ", n),
+            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(" t:timeless ", Style::default().fg(MUTED))
     };
 
     let rip = if machine.bitness() == 64 {
@@ -277,8 +367,21 @@ fn draw_header(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
             format!(" {} ", machine.arch.name()),
             Style::default().fg(ACCENT).bg(Color::Rgb(30, 40, 55)),
         ),
+        if machine.is_elf() {
+            Span::styled(
+                " ELF ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT2)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw("")
+        },
         Span::raw(" "),
         halt_span,
+        Span::raw(" "),
+        timeless_span,
         Span::raw("  "),
         Span::styled(format!("{} ", machine.arch.pc_name()), Style::default().fg(MUTED)),
         Span::styled(rip, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
@@ -296,6 +399,8 @@ fn draw_header(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
             ),
             Style::default().fg(BYTE),
         ),
+        Span::raw("  "),
+        Span::styled(machine.sched_label(), Style::default().fg(MUTED)),
     ]);
 
     let line2 = Line::from(vec![
@@ -310,8 +415,41 @@ fn draw_header(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
         Span::styled(insn, insn_style),
     ]);
 
+    let syscall_text = machine
+        .last_syscall
+        .as_deref()
+        .unwrap_or("— no syscall yet —");
+    let line3 = Line::from(vec![
+        Span::styled(
+            " syscall ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT2)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            fit(syscall_text, area.width.saturating_sub(14) as usize),
+            Style::default()
+                .fg(if machine.last_syscall.is_some() {
+                    Color::White
+                } else {
+                    MUTED
+                })
+                .add_modifier(if machine.last_syscall.is_some() {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+    ]);
+
     frame.render_widget(
-        Paragraph::new(vec![line1, line2]).block(panel("status", matches!(machine.halt, Halt::Running))),
+        Paragraph::new(vec![line1, line2, line3])
+            .block(panel(
+                "status",
+                matches!(machine.halt, Halt::Running | Halt::NeedsStdin(_)),
+            )),
         area,
     );
 }
@@ -319,56 +457,205 @@ fn draw_header(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
 fn draw_gauges(frame: &mut Frame, area: Rect, machine: &Machine) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(30), Constraint::Percentage(25)])
+        .constraints([
+            Constraint::Percentage(40),
+            Constraint::Percentage(25),
+            Constraint::Percentage(35),
+        ])
         .split(area);
 
     let code_pct = (machine.code_progress() * 100.0) as u16;
-    let code = LineGauge::default()
-        .filled_style(Style::default().fg(ACCENT).bg(Color::Rgb(25, 35, 50)))
-        .unfilled_style(Style::default().fg(Color::Rgb(35, 45, 60)))
-        .label(Line::from(Span::styled(
-            format!(" code {code_pct}% "),
-            Style::default().fg(ACCENT),
-        )))
-        .ratio(machine.code_progress())
-        .filled_symbol(symbols::line::THICK_HORIZONTAL)
-        .unfilled_symbol(symbols::line::THICK_HORIZONTAL);
-    frame.render_widget(code, cols[0]);
+    frame.render_widget(
+        LineGauge::default()
+            .filled_style(Style::default().fg(ACCENT).bg(Color::Rgb(25, 35, 50)))
+            .unfilled_style(Style::default().fg(Color::Rgb(35, 45, 60)))
+            .label(Line::from(Span::styled(
+                format!(" code {code_pct}% "),
+                Style::default().fg(ACCENT),
+            )))
+            .ratio(machine.code_progress())
+            .filled_symbol(symbols::line::THICK_HORIZONTAL)
+            .unfilled_symbol(symbols::line::THICK_HORIZONTAL),
+        cols[0],
+    );
 
     let used = machine.stack_used();
-    let stack_ratio = (used as f64 / STACK_SIZE as f64).clamp(0.0, 1.0);
-    let stack = LineGauge::default()
-        .filled_style(Style::default().fg(RSP_BG).bg(Color::Rgb(25, 35, 50)))
-        .unfilled_style(Style::default().fg(Color::Rgb(35, 45, 60)))
-        .label(Line::from(Span::styled(
-            format!(" stack {used:#x} "),
-            Style::default().fg(RSP_BG),
-        )))
-        .ratio(stack_ratio)
-        .filled_symbol(symbols::line::THICK_HORIZONTAL)
-        .unfilled_symbol(symbols::line::THICK_HORIZONTAL);
-    frame.render_widget(stack, cols[1]);
+    let stack_ratio = (used as f64 / machine.stack_size_bytes() as f64).clamp(0.0, 1.0);
+    frame.render_widget(
+        LineGauge::default()
+            .filled_style(Style::default().fg(RSP_BG).bg(Color::Rgb(25, 35, 50)))
+            .unfilled_style(Style::default().fg(Color::Rgb(35, 45, 60)))
+            .label(Line::from(Span::styled(
+                format!(" stack {used:#x} "),
+                Style::default().fg(RSP_BG),
+            )))
+            .ratio(stack_ratio)
+            .filled_symbol(symbols::line::THICK_HORIZONTAL)
+            .unfilled_symbol(symbols::line::THICK_HORIZONTAL),
+        cols[1],
+    );
 
-    let spark_data: Vec<u64> = if machine.activity.is_empty() {
+    // Right column: timeline (optional) → mem → Δregs (stacked).
+    let timeless = machine.trace.enabled || !machine.trace.is_empty();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(if timeless {
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ]
+        } else {
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ]
+        })
+        .split(cols[2]);
+    if timeless {
+        frame.render_widget(Paragraph::new(timeless_timeline_line(machine)), rows[0]);
+        render_mem_spark(frame, rows[1], &machine.mem_activity);
+        render_labeled_spark(frame, rows[2], "Δregs", CHANGE_BG, &machine.activity);
+    } else {
+        render_mem_spark(frame, rows[0], &machine.mem_activity);
+        render_labeled_spark(frame, rows[1], "Δregs", CHANGE_BG, &machine.activity);
+    }
+}
+
+fn render_labeled_spark(
+    frame: &mut Frame,
+    area: Rect,
+    label: &'static str,
+    color: Color,
+    samples: &[u64],
+) {
+    let label_w = (label.chars().count() + 1) as u16;
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(label_w.max(4)), Constraint::Min(3)])
+        .split(area);
+    let data = spark_tail(samples, cols[1].width.max(1) as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!(" {label}"),
+            Style::default().fg(color),
+        )),
+        cols[0],
+    );
+    frame.render_widget(
+        Sparkline::default()
+            .data(&data)
+            .max(16)
+            .style(Style::default().fg(color)),
+        cols[1],
+    );
+}
+
+/// Mem sparkline with per-sample colors (teal → lime → amber by intensity).
+fn render_mem_spark(frame: &mut Frame, area: Rect, samples: &[u64]) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(4), Constraint::Min(3)])
+        .split(area);
+    let width = cols[1].width.max(1) as usize;
+    let data = spark_tail(samples, width);
+    frame.render_widget(
+        Paragraph::new(Span::styled(" mem", Style::default().fg(MEM_SPARK))),
+        cols[0],
+    );
+
+    let bars: Vec<Span<'static>> = data
+        .iter()
+        .map(|&v| {
+            Span::styled(
+                spark_glyph(v, 16).to_string(),
+                Style::default().fg(mem_spark_color(v)),
+            )
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(Line::from(bars)), cols[1]);
+}
+
+fn mem_spark_color(v: u64) -> Color {
+    match v {
+        0..=1 => MEM_SPARK_QUIET,
+        2..=4 => MEM_SPARK_LOW,
+        5..=7 => MEM_SPARK_MID,
+        8..=11 => MEM_SPARK_HIGH,
+        _ => MEM_SPARK_HOT,
+    }
+}
+
+fn spark_glyph(v: u64, max: u64) -> char {
+    const GLYPHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let max = max.max(1);
+    let idx = ((v.min(max) as f64 / max as f64) * (GLYPHS.len() - 1) as f64).round() as usize;
+    GLYPHS[idx.min(GLYPHS.len() - 1)]
+}
+
+/// Last `width` samples (or `[0]` if empty) so long runs stay in sync with the widget.
+fn spark_tail(samples: &[u64], width: usize) -> Vec<u64> {
+    let width = width.max(1);
+    if samples.is_empty() {
         vec![0]
     } else {
-        machine.activity.clone()
+        let start = samples.len().saturating_sub(width);
+        samples[start..].to_vec()
+    }
+}
+
+fn timeless_timeline_line(machine: &Machine) -> Line<'static> {
+    let n = machine.trace.len();
+    let cur = machine.trace_view_index().unwrap_or(0);
+    let width = 14usize;
+    let mut bar = String::with_capacity(width);
+    if n == 0 {
+        bar.push_str(&"·".repeat(width));
+    } else {
+        let pos = ((cur as f64 / (n.saturating_sub(1).max(1) as f64)) * (width.saturating_sub(1) as f64))
+            .round() as usize;
+        for i in 0..width {
+            if i == pos {
+                bar.push('◆');
+            } else if i < pos {
+                bar.push('━');
+            } else {
+                bar.push('─');
+            }
+        }
+    }
+    let (reads, writes) = machine.trace.access_counts(cur);
+    let rip = machine
+        .trace
+        .get(cur)
+        .map(|e| e.rip)
+        .unwrap_or_else(|| machine.pc());
+    let mode = if !machine.trace.enabled {
+        "off"
+    } else if machine.trace_at_tip() {
+        "rec"
+    } else {
+        "seek"
     };
-    let spark = Sparkline::default()
-        .data(&spark_data)
-        .max(10)
-        .style(Style::default().fg(CHANGE_BG));
-    // Label via a tiny overlay paragraph on the left of the spark area is awkward;
-    // put a bordered-looking prefix by splitting.
-    let spark_cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(10), Constraint::Min(4)])
-        .split(cols[2]);
-    frame.render_widget(
-        Paragraph::new(Span::styled(" Δregs ", Style::default().fg(CHANGE_BG))),
-        spark_cols[0],
-    );
-    frame.render_widget(spark, spark_cols[1]);
+    Line::from(vec![
+        Span::styled(format!(" {mode} "), Style::default().fg(Color::Black).bg(ACCENT2).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {bar} "), Style::default().fg(ACCENT2)),
+        Span::styled(format!("{cur}/{n} "), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{:#x} ", rip), Style::default().fg(MUTED)),
+        Span::styled(
+            format!(" R {reads} "),
+            Style::default().fg(MEM_READ_FG).bg(MEM_READ_BG),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!(" W {writes} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(MEM_WRITE_FG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])
 }
 
 fn draw_main(frame: &mut Frame, area: Rect, machine: &mut Machine, ui: &UiState) {
@@ -655,12 +942,20 @@ fn draw_regs(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
 
 fn draw_memory(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
     let focused = ui.focus == Focus::Mem;
+    let timeless = machine.trace.enabled || !machine.trace.is_empty();
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(2), Constraint::Min(6), Constraint::Length(4)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(if timeless { 1 } else { 2 }),
+            Constraint::Min(6),
+            Constraint::Length(if timeless { 5 } else { 4 }),
+        ])
         .split(area);
 
-    let tabs = Tabs::new(vec![" code ", " stack ", " bytes ", " maps "])
+    let tabs = Tabs::new(vec![
+        " code ", " stack ", " mem ", " maps ", " elf ", " vfs ",
+    ])
         .select(ui.mem_view.index())
         .style(Style::default().fg(MUTED).bg(BG_PANEL))
         .highlight_style(Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
@@ -676,14 +971,59 @@ fn draw_memory(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
         ));
     frame.render_widget(tabs, rows[0]);
 
-    // Region overview strip (code ▓ / stack ░ with RIP/SP markers).
-    frame.render_widget(Paragraph::new(region_strip(machine)), rows[1]);
+    if timeless {
+        frame.render_widget(Paragraph::new(timeless_hint_line(machine)), rows[1]);
+    } else if matches!(ui.mem_view, MemView::Data) {
+        frame.render_widget(Paragraph::new(all_mem_hint_line(machine, ui)), rows[1]);
+    } else {
+        frame.render_widget(Paragraph::new(region_strip(machine)), rows[1]);
+    }
 
+    let body_rows = rows[2].height.saturating_sub(2) as usize;
     let body_lines = match ui.mem_view {
-        MemView::Stack => stack_view_lines(machine, ui, rows[2].height.saturating_sub(2) as usize),
+        MemView::Stack => stack_view_lines(machine, ui, body_rows),
         MemView::Maps => maps_view_lines(machine),
-        MemView::Code | MemView::Data => hex_view_lines(machine, ui, rows[2].height.saturating_sub(2) as usize),
+        MemView::Elf => elf_view_lines(machine),
+        MemView::Vfs => vfs_view_lines(machine, ui, body_rows),
+        MemView::Code | MemView::Data => hex_view_lines(machine, ui, body_rows),
     };
+    let mut legend = vec![
+        Span::styled(
+            format!(" ■{} ", machine.arch.pc_name()),
+            Style::default().fg(RIP_FG).bg(RIP_BG),
+        ),
+        Span::styled(
+            format!(" ■{} ", machine.arch.sp_name().to_ascii_uppercase()),
+            Style::default().fg(Color::White).bg(RSP_BG),
+        ),
+    ];
+    if timeless {
+        legend.extend([
+            Span::styled("  R  ", Style::default().fg(MEM_READ_FG).bg(MEM_READ_BG)),
+            Span::raw(" "),
+            Span::styled(
+                "  W  ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(MEM_WRITE_FG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " RW ",
+                Style::default()
+                    .fg(MEM_RW_FG)
+                    .bg(MEM_RW_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(" ·w ", Style::default().fg(MEM_PRIOR_W_FG).bg(MEM_PRIOR_W_BG)),
+            Span::styled("  access", Style::default().fg(MUTED)),
+        ]);
+    } else {
+        legend.push(Span::styled(" ◆code  ↑↓ ", Style::default().fg(MUTED)));
+    }
+
     frame.render_widget(
         Paragraph::new(body_lines).block(
             Block::default()
@@ -694,31 +1034,125 @@ fn draw_memory(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
                     format!(" {}  scroll={} ", ui.mem_view.label(), ui.mem_scroll),
                     Style::default().fg(MUTED),
                 ))
-                .title_bottom(Line::from(vec![
-                    Span::styled(format!(" ■{} ", machine.arch.pc_name()), Style::default().fg(RIP_FG).bg(RIP_BG)),
-                    Span::styled(format!(" ■{} ", machine.arch.sp_name().to_ascii_uppercase()), Style::default().fg(Color::White).bg(RSP_BG)),
-                    Span::styled(" ◆code-ptr ", Style::default().fg(ACCENT2)),
-                    Span::styled(" ↑↓ scroll ", Style::default().fg(MUTED)),
-                ])),
+                .title_bottom(Line::from(legend)),
         ),
         rows[2],
     );
 
-    // stdout + trail
-    let out = String::from_utf8_lossy(&machine.linux.stdout);
+    frame.render_widget(
+        Paragraph::new(memory_footer_lines(machine))
+            .wrap(Wrap { trim: false })
+            .block(panel(
+                if timeless {
+                    "timeless · stdout"
+                } else {
+                    "stdout · trail"
+                },
+                false,
+            )),
+        rows[3],
+    );
+}
+
+fn timeless_hint_line(machine: &Machine) -> Line<'static> {
+    let cur = machine.trace_view_index().unwrap_or(0);
+    let entry = machine.trace.get(cur);
+    let insn_rip = entry.map(|e| e.rip).unwrap_or(0);
+    let sys = entry.map(|e| e.is_syscall).unwrap_or(false);
+    let tip = machine.trace_at_tip();
+    Line::from(vec![
+        Span::styled(
+            if tip { " live tip " } else { " scrubbing " },
+            Style::default()
+                .fg(Color::Black)
+                .bg(if tip { OK } else { WARN })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" insn@{insn_rip:#x} "),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        ),
+        if sys {
+            Span::styled(" syscall ", Style::default().fg(Color::Black).bg(BAD))
+        } else {
+            Span::raw("")
+        },
+        Span::styled("  ← back  → fwd  t toggle  ", Style::default().fg(MUTED)),
+        Span::styled("stack/bytes show R·W tints", Style::default().fg(ACCENT2)),
+    ])
+}
+
+fn memory_footer_lines(machine: &Machine) -> Vec<Line<'static>> {
     let mut out_lines: Vec<Line> = Vec::new();
-    if out.is_empty() {
-        out_lines.push(Line::from(Span::styled("∅ stdout empty", Style::default().fg(MUTED))));
+    let accesses = machine.current_trace_accesses();
+    if !accesses.is_empty() {
+        let mut parts: Vec<Span> = vec![
+            Span::styled(" this insn ", Style::default().fg(Color::Black).bg(ACCENT2).add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+        ];
+        for (i, acc) in accesses.iter().take(5).enumerate() {
+            if i > 0 {
+                parts.push(Span::styled("  │  ", Style::default().fg(BORDER)));
+            }
+            let (label, style) = if acc.is_write {
+                (
+                    " W ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(MEM_WRITE_FG)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                (" R ", Style::default().fg(MEM_READ_FG).bg(MEM_READ_BG))
+            };
+            parts.push(Span::styled(label, style));
+            // Keep a clear gap between the tinted badge and the address.
+            parts.push(Span::raw("  "));
+            parts.push(Span::styled(
+                format!("{:#x}", acc.addr),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ));
+            parts.push(Span::styled(
+                format!("+{}", acc.size),
+                Style::default().fg(MUTED),
+            ));
+            if let Some(d) = acc.data {
+                parts.push(Span::styled(format!("  = {d:#x}"), Style::default().fg(ACCENT2)));
+            }
+        }
+        if accesses.len() > 5 {
+            parts.push(Span::styled(
+                format!("  +{} more", accesses.len() - 5),
+                Style::default().fg(MUTED),
+            ));
+        }
+        out_lines.push(Line::from(parts));
+    } else if machine.trace.enabled || !machine.trace.is_empty() {
+        out_lines.push(Line::from(Span::styled(
+            " this insn · no memory accesses — step or scrub to a load/store",
+            Style::default().fg(MUTED),
+        )));
+    }
+
+    let out = String::from_utf8_lossy(&machine.linux.stdout);
+    if out.is_empty() && out_lines.is_empty() {
+        out_lines.push(Line::from(Span::styled(
+            "∅ stdout empty",
+            Style::default().fg(MUTED),
+        )));
     } else {
         for l in out.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev() {
-            out_lines.push(Line::from(Span::styled(l.to_string(), Style::default().fg(OK))));
+            out_lines.push(Line::from(vec![
+                Span::styled("out ", Style::default().fg(MUTED)),
+                Span::styled(l.to_string(), Style::default().fg(OK)),
+            ]));
         }
     }
     let recent: String = machine
         .insn_history
         .iter()
         .rev()
-        .take(6)
+        .take(5)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -731,23 +1165,379 @@ fn draw_memory(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
             Span::styled(recent, Style::default().fg(ACCENT2).bg(INSN_BG)),
         ]));
     }
-    frame.render_widget(
-        Paragraph::new(out_lines)
-            .wrap(Wrap { trim: false })
-            .block(panel("stdout · trail", false)),
-        rows[3],
-    );
+    out_lines
+}
+
+fn format_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KiB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn open_flags_label(flags: u32) -> &'static str {
+    match flags & 0o3 {
+        0 => "RDONLY",
+        1 => "WRONLY",
+        2 => "RDWR",
+        _ => "?",
+    }
+}
+
+fn vfs_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let vfs = &machine.linux.vfs;
+    let has_sysroot = vfs.has_sysroot();
+    let mem_files = vfs.list_in_memory_files();
+    let accessed = vfs.list_accessed_paths();
+    let fds = machine.linux.fd_table.list();
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            " VFS ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT2)
+                .add_modifier(Modifier::BOLD),
+        ),
+        if has_sysroot {
+            Span::styled(
+                " sysroot ",
+                Style::default().fg(Color::Black).bg(OK).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(" mem-only ", Style::default().fg(MUTED).bg(Color::Rgb(40, 44, 55)))
+        },
+        Span::styled(
+            format!(
+                "  mem={}  seen={}  fds={} ",
+                mem_files.len(),
+                accessed.len(),
+                fds.len()
+            ),
+            Style::default().fg(MUTED),
+        ),
+    ]));
+
+    match vfs.sysroot_path().or(machine.sysroot.as_deref()) {
+        Some(root) => lines.push(Line::from(vec![
+            Span::styled(" host ", Style::default().fg(MUTED)),
+            Span::styled(fit(root, 56), Style::default().fg(OK)),
+        ])),
+        None => lines.push(Line::from(Span::styled(
+            " host  (no --sysroot — use vfs.add_file / in-memory only)",
+            Style::default().fg(MUTED),
+        ))),
+    }
+
+    // Stdio + open guest fds.
+    lines.push(Line::from(Span::styled(
+        " ── open fds ──",
+        Style::default().fg(MUTED),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled(format!("{:<5}", "fd"), Style::default().fg(MUTED)),
+        Span::styled(format!("{:<8}", "mode"), Style::default().fg(MUTED)),
+        Span::styled(format!("{:<10}", "pos/size"), Style::default().fg(MUTED)),
+        Span::styled("path", Style::default().fg(MUTED)),
+    ]));
+    for (fd, path) in [(0u32, "<stdin>"), (1, "<stdout>"), (2, "<stderr>")] {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{fd:<5}"), Style::default().fg(ACCENT)),
+            Span::styled(format!("{:<8}", if fd == 0 { "RDONLY" } else { "WRONLY" }), Style::default().fg(MUTED)),
+            Span::styled(format!("{:<10}", "—"), Style::default().fg(MUTED)),
+            Span::styled(path.to_string(), Style::default().fg(BYTE)),
+        ]));
+    }
+    let fd_skip = ui.mem_scroll.min(fds.len().saturating_sub(1));
+    for (fd, entry) in fds.iter().skip(fd_skip).take(8) {
+        let kind = if entry.pipe_read {
+            "PIPE-R"
+        } else if entry.pipe_write {
+            "PIPE-W"
+        } else {
+            open_flags_label(entry.fd_flags.open_flags)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{fd:<5}"), Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{kind:<8}"), Style::default().fg(OK)),
+            Span::styled(
+                format!("{}/{}", entry.pos, entry.data.len()),
+                Style::default().fg(BYTE),
+            ),
+            Span::raw("  "),
+            Span::styled(fit(&entry.path, 40), Style::default().fg(Color::White)),
+        ]));
+    }
+    if fds.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no extra fds — only stdio until openat)",
+            Style::default().fg(MUTED),
+        )));
+    } else if fd_skip + 8 < fds.len() {
+        lines.push(Line::from(Span::styled(
+            format!("  … {} more (↑↓ scroll)", fds.len().saturating_sub(fd_skip + 8)),
+            Style::default().fg(MUTED),
+        )));
+    }
+
+    // Paths the guest has actually resolved.
+    lines.push(Line::from(Span::styled(
+        " ── accessed ──",
+        Style::default().fg(MUTED),
+    )));
+    if accessed.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (none yet — step a dynamic ELF / openat to populate)",
+            Style::default().fg(MUTED),
+        )));
+    } else {
+        let skip = ui.mem_scroll.min(accessed.len().saturating_sub(1));
+        for path in accessed.iter().skip(skip).take(6) {
+            let size = vfs.file_size(path).unwrap_or(0);
+            let dirty = vfs.is_modified(path);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if dirty { " * " } else { "   " },
+                    Style::default().fg(WARN),
+                ),
+                Span::styled(fit(path, 44), Style::default().fg(ACCENT2)),
+                Span::styled(
+                    format!("  {:>8}", format_bytes(size)),
+                    Style::default().fg(BYTE),
+                ),
+            ]));
+        }
+    }
+
+    // In-memory overlay.
+    lines.push(Line::from(Span::styled(
+        " ── in-memory ──",
+        Style::default().fg(MUTED),
+    )));
+    if mem_files.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (empty overlay)",
+            Style::default().fg(MUTED),
+        )));
+    } else {
+        for (path, size) in mem_files.iter().take(8) {
+            let dirty = vfs.is_modified(path);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if dirty { " * " } else { "   " },
+                    Style::default().fg(WARN),
+                ),
+                Span::styled(fit(path, 44), Style::default().fg(Color::White)),
+                Span::styled(
+                    format!("  {:>8}", format_bytes(*size)),
+                    Style::default().fg(BYTE),
+                ),
+            ]));
+        }
+    }
+
+    // Sysroot tree (capped).
+    if has_sysroot {
+        lines.push(Line::from(Span::styled(
+            " ── sysroot tree ──",
+            Style::default().fg(MUTED),
+        )));
+        let tree = vfs.list_sysroot_entries(48);
+        let skip = ui.mem_scroll.min(tree.len().saturating_sub(1));
+        let budget = rows.saturating_sub(lines.len()).max(4);
+        for (path, size, is_dir) in tree.iter().skip(skip).take(budget) {
+            let seen = accessed.iter().any(|a| a == path);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if *is_dir { " dir " } else { " file" },
+                    Style::default().fg(if *is_dir { MUTED } else { OK }),
+                ),
+                Span::styled(
+                    fit(path, 42),
+                    if seen {
+                        Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    },
+                ),
+                if *is_dir {
+                    Span::raw("")
+                } else {
+                    Span::styled(
+                        format!("  {:>8}", format_bytes(*size)),
+                        Style::default().fg(BYTE),
+                    )
+                },
+                if seen {
+                    Span::styled("  seen", Style::default().fg(ACCENT2))
+                } else {
+                    Span::raw("")
+                },
+            ]));
+        }
+        if tree.len() > skip + budget {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  … {} more (↑↓ scroll)",
+                    tree.len().saturating_sub(skip + budget)
+                ),
+                Style::default().fg(MUTED),
+            )));
+        }
+    }
+
+    if lines.len() > rows && rows > 0 {
+        lines.truncate(rows);
+    }
+    lines
+}
+
+fn elf_view_lines(machine: &Machine) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let Some(info) = &machine.elf else {
+        lines.push(Line::from(Span::styled(
+            " shellcode mode — load an ELF with --file to see segments / interp / auxv meta",
+            Style::default().fg(MUTED),
+        )));
+        return lines;
+    };
+
+    let kind = if info.interp_path.is_some() {
+        "dynamic"
+    } else {
+        "static"
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" ELF ", Style::default().fg(Color::Black).bg(ACCENT2).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {kind} "), Style::default().fg(ACCENT).bg(Color::Rgb(30, 40, 55))),
+        Span::styled(
+            format!(" {} ", machine.arch.name()),
+            Style::default().fg(OK),
+        ),
+        Span::styled(
+            fit(&machine.options.source, 40),
+            Style::default().fg(Color::White),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(" entry ", Style::default().fg(MUTED)),
+        Span::styled(format!("{:#x}", info.entry), Style::default().fg(RIP_FG).bg(RIP_BG).add_modifier(Modifier::BOLD)),
+        Span::styled("  AT_ENTRY ", Style::default().fg(MUTED)),
+        Span::styled(format!("{:#x}", info.original_entry), Style::default().fg(ACCENT2)),
+        Span::styled("  brk ", Style::default().fg(MUTED)),
+        Span::styled(format!("{:#x}", info.brk_start), Style::default().fg(BYTE)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(" phdr ", Style::default().fg(MUTED)),
+        Span::styled(
+            format!("{:#x} ×{} (entsize {})", info.phdr_addr, info.phdr_count, info.phdr_entry_size),
+            Style::default().fg(Color::White),
+        ),
+        Span::styled("  stack ", Style::default().fg(MUTED)),
+        Span::styled(format!("{:#x}", info.stack_top), Style::default().fg(RSP_BG)),
+    ]));
+
+    match &info.interp_path {
+        Some(path) => {
+            lines.push(Line::from(vec![
+                Span::styled(" interp ", Style::default().fg(MUTED)),
+                Span::styled(path.clone(), Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD)),
+                Span::styled("  base ", Style::default().fg(MUTED)),
+                Span::styled(format!("{:#x}", info.interp_base), Style::default().fg(BYTE)),
+                Span::styled("  entry ", Style::default().fg(MUTED)),
+                Span::styled(format!("{:#x}", info.interp_entry), Style::default().fg(OK)),
+            ]));
+        }
+        None => {
+            lines.push(Line::from(Span::styled(
+                " interp  (none — statically linked)",
+                Style::default().fg(MUTED),
+            )));
+        }
+    }
+
+    if let Some(root) = &machine.sysroot {
+        lines.push(Line::from(vec![
+            Span::styled(" sysroot ", Style::default().fg(MUTED)),
+            Span::styled(root.clone(), Style::default().fg(OK)),
+        ]));
+    }
+
+    lines.push(Line::from(Span::styled(
+        " ── PT_LOAD (main) ──",
+        Style::default().fg(MUTED),
+    )));
+    for (i, (s, e)) in info.main_ranges.iter().enumerate() {
+        let here = machine.pc() >= *s && machine.pc() < *e;
+        lines.push(Line::from(vec![
+            Span::styled(format!("  [{i}] "), Style::default().fg(MUTED)),
+            Span::styled(
+                format!("{s:#018x}..{e:#018x}"),
+                if here {
+                    Style::default().fg(RIP_FG).bg(RIP_BG).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(ACCENT)
+                },
+            ),
+            Span::styled(
+                format!("  {:#x} B", e.saturating_sub(*s)),
+                Style::default().fg(BYTE),
+            ),
+            if here {
+                Span::styled("  ◀PC", Style::default().fg(RIP_FG).bg(RIP_BG))
+            } else {
+                Span::raw("")
+            },
+        ]));
+    }
+    if !info.interp_ranges.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " ── PT_LOAD (interpreter) ──",
+            Style::default().fg(MUTED),
+        )));
+        for (i, (s, e)) in info.interp_ranges.iter().enumerate() {
+            let here = machine.pc() >= *s && machine.pc() < *e;
+            lines.push(Line::from(vec![
+                Span::styled(format!("  [{i}] "), Style::default().fg(MUTED)),
+                Span::styled(
+                    format!("{s:#018x}..{e:#018x}"),
+                    if here {
+                        Style::default().fg(RIP_FG).bg(RIP_BG).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(ACCENT2)
+                    },
+                ),
+                Span::styled(
+                    format!("  {:#x} B", e.saturating_sub(*s)),
+                    Style::default().fg(BYTE),
+                ),
+            ]));
+        }
+    }
+    lines
 }
 
 fn region_strip(machine: &Machine) -> Line<'static> {
     let mut spans = vec![Span::styled(" map ", Style::default().fg(MUTED))];
+    let stack_lo = machine.stack_top().saturating_sub(machine.stack_size_bytes());
     for (start, len, perms) in machine.region_list() {
-        let kind = if start == CODE_BASE {
+        let kind = if start == machine.code_base() || start == CODE_BASE {
             "CODE"
-        } else if start == binb_linux::HEAP_BASE {
+        } else if start == machine.linux.brk_start {
             "HEAP"
-        } else if start >= STACK_TOP - STACK_SIZE {
+        } else if start >= stack_lo {
             "STACK"
+        } else if machine
+            .elf
+            .as_ref()
+            .map(|e| e.interp_ranges.iter().any(|&(s, _)| s == start))
+            .unwrap_or(false)
+        {
+            "LDSO"
         } else {
             "MEM"
         };
@@ -775,13 +1565,86 @@ fn region_strip(machine: &Machine) -> Line<'static> {
     Line::from(spans)
 }
 
+fn access_tint_style(tint: MemAccessTint) -> Style {
+    match tint {
+        MemAccessTint::Read => Style::default().fg(MEM_READ_FG).bg(MEM_READ_BG),
+        MemAccessTint::Write => Style::default()
+            .fg(MEM_WRITE_FG)
+            .bg(MEM_WRITE_BG)
+            .add_modifier(Modifier::BOLD),
+        MemAccessTint::ReadWrite => Style::default()
+            .fg(MEM_RW_FG)
+            .bg(MEM_RW_BG)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        MemAccessTint::PriorWrite => Style::default().fg(MEM_PRIOR_W_FG).bg(MEM_PRIOR_W_BG),
+    }
+}
+
+fn word_access_tint_marks(
+    marks: &[u8],
+    mark_base: u64,
+    addr: u64,
+    size: u64,
+) -> Option<MemAccessTint> {
+    let mut acc: Option<MemAccessTint> = None;
+    for off in 0..size {
+        let a = addr + off;
+        if a < mark_base {
+            continue;
+        }
+        let idx = (a - mark_base) as usize;
+        if idx >= marks.len() {
+            break;
+        }
+        if let Some(t) = MemAccessTint::from_mark(marks[idx]) {
+            acc = Some(match acc {
+                Some(prev) => prev.merge(t),
+                None => t,
+            });
+        }
+    }
+    acc
+}
+
+fn stack_access_mark(at_sp: bool, access: Option<MemAccessTint>, points_code: bool) -> (&'static str, Style) {
+    // Fixed 3-col badge (` R `, ` W `, …) so the address never butts against the letter.
+    if at_sp {
+        (
+            " > ",
+            Style::default()
+                .fg(Color::White)
+                .bg(RSP_BG)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        match access {
+            Some(MemAccessTint::ReadWrite) => (
+                "RW ",
+                access_tint_style(MemAccessTint::ReadWrite),
+            ),
+            Some(MemAccessTint::Write) => (
+                " W ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(MEM_WRITE_FG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Some(MemAccessTint::Read) => (" R ", access_tint_style(MemAccessTint::Read)),
+            Some(MemAccessTint::PriorWrite) => (" · ", access_tint_style(MemAccessTint::PriorWrite)),
+            None if points_code => (" * ", Style::default().fg(ACCENT2)),
+            None => ("   ", Style::default()),
+        }
+    }
+}
+
 fn stack_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'static>> {
-    // Columns (ASCII-only markers so widths stay stable):
-    // M(1) ADDR(10+1) VALUE(16|8) LABEL(14) NOTE
+    // Columns (fixed-width, ASCII markers):
+    // ACC(3) gap(1) ADDR(10+1) VALUE(16|8+1) LABEL(14) NOTE
     let ptr = machine.ptr_size();
     let val_w = if ptr == 8 { 16 } else { 8 };
     let mut lines = vec![Line::from(vec![
-        Span::styled(" ", Style::default().fg(MUTED)),
+        Span::styled("acc", Style::default().fg(MUTED)),
+        Span::raw(" "),
         Span::styled(format!("{:<11}", "address"), Style::default().fg(MUTED)),
         Span::styled(fit("value", val_w + 1), Style::default().fg(MUTED)),
         Span::styled(format!("{:<14}", "label"), Style::default().fg(MUTED)),
@@ -790,6 +1653,18 @@ fn stack_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'s
 
     let words = machine.stack_words(rows.saturating_sub(1).max(3), ui.mem_scroll);
     let sp = machine.sp();
+    let (mark_base, marks) = if words.is_empty() {
+        (0u64, Vec::new())
+    } else {
+        let lo = words.iter().map(|w| w.addr).min().unwrap_or(0);
+        let hi = words
+            .iter()
+            .map(|w| w.addr.saturating_add(ptr as u64))
+            .max()
+            .unwrap_or(lo);
+        let len = (hi - lo) as usize;
+        (lo, machine.trace_access_marks(lo, len))
+    };
     for w in words {
         let at_sp = w.addr == sp;
         let hex = match w.value {
@@ -797,24 +1672,26 @@ fn stack_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'s
             Some(v) => format!("{:08x}", v as u32),
             None => "?".repeat(val_w),
         };
+        let code_base = machine.code_base();
         let points_code = w
             .value
-            .is_some_and(|v| v >= CODE_BASE && v < CODE_BASE + machine.code_len);
-        let marker = if at_sp {
-            '>'
-        } else if points_code {
-            '*'
-        } else {
-            ' '
-        };
+            .is_some_and(|v| v >= code_base && v < code_base + machine.code_mapped.max(machine.code_len));
+        let access = word_access_tint_marks(&marks, mark_base, w.addr, ptr as u64);
+        let (mark, marker_style) = stack_access_mark(at_sp, access, points_code);
         let row_style = if at_sp {
             Style::default().fg(Color::White).bg(RSP_BG).add_modifier(Modifier::BOLD)
         } else {
             Style::default()
         };
-        let addr_style = if at_sp { row_style } else { Style::default().fg(MUTED) };
+        let addr_style = if at_sp {
+            row_style
+        } else {
+            Style::default().fg(MUTED)
+        };
         let val_style = if at_sp {
             row_style
+        } else if let Some(tint) = access {
+            access_tint_style(tint)
         } else if w.value == Some(0) {
             Style::default().fg(ZERO)
         } else if points_code {
@@ -828,17 +1705,21 @@ fn stack_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'s
             Style::default().fg(ACCENT)
         };
         lines.push(Line::from(vec![
-            Span::styled(format!("{marker}"), if at_sp { row_style } else if points_code { Style::default().fg(ACCENT2) } else { Style::default().fg(MUTED) }),
+            Span::styled(mark, marker_style),
+            Span::raw(" "),
             Span::styled(format!("{:#010x} ", w.addr), addr_style),
             Span::styled(format!("{hex} "), val_style),
             Span::styled(format!("{:<14}", w.label), label_style),
-            Span::styled(fit(&w.note, 24), Style::default().fg(if points_code { ACCENT2 } else { MUTED })),
+            Span::styled(
+                fit(&w.note, 24),
+                Style::default().fg(if points_code { ACCENT2 } else { MUTED }),
+            ),
         ]));
     }
     lines
 }
 
-fn hex_cell_style(b: &DumpByte, in_rip: bool, at_sp: bool) -> Style {
+fn hex_cell_style(b: &DumpByte, in_rip: bool, at_sp: bool, access: Option<MemAccessTint>) -> Style {
     if !b.ok {
         return Style::default().fg(BAD);
     }
@@ -846,6 +1727,8 @@ fn hex_cell_style(b: &DumpByte, in_rip: bool, at_sp: bool) -> Style {
         Style::default().fg(RIP_FG).bg(RIP_BG).add_modifier(Modifier::BOLD)
     } else if at_sp {
         Style::default().fg(Color::White).bg(RSP_BG)
+    } else if let Some(tint) = access {
+        access_tint_style(tint)
     } else if b.value == 0 {
         Style::default().fg(ZERO)
     } else if (b.value as char).is_ascii_graphic() {
@@ -855,73 +1738,175 @@ fn hex_cell_style(b: &DumpByte, in_rip: bool, at_sp: bool) -> Style {
     }
 }
 
-fn hex_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'static>> {
-    let row_bytes = 16usize;
-    // Reserve one row for the column header.
-    let body_rows = rows.saturating_sub(1).max(1);
-    let visible = body_rows * row_bytes;
-    let (base, total) = match ui.mem_view {
-        // Full mapped code image (blob + pad), scrollable — not capped at 512.
-        MemView::Code => (CODE_BASE, machine.code_mapped.max(0x1000) as usize),
-        MemView::Data => {
-            let sp = machine.sp().saturating_sub(64);
-            (sp, 256usize)
-        }
-        _ => (CODE_BASE, 64),
-    };
-    let scroll_bytes = ui.mem_scroll.saturating_mul(row_bytes).min(total.saturating_sub(row_bytes));
-    let start = base.saturating_add(scroll_bytes as u64);
-    let len = visible.min(total.saturating_sub(scroll_bytes));
+fn all_mem_hint_line(machine: &Machine, ui: &UiState) -> Line<'static> {
+    let segs = machine.mapped_segments();
+    let total = machine.mapped_byte_count();
+    let flat = ui.mem_scroll.saturating_mul(16).min(total.saturating_sub(1));
+    let addr = machine.flat_to_addr(flat).unwrap_or(0);
+    let seg_i = machine.segment_index_of(addr).map(|i| i + 1).unwrap_or(0);
+    Line::from(vec![
+        Span::styled(" mapped ", Style::default().fg(MUTED)),
+        Span::styled(
+            format!("{total:#x}B / {} segs", segs.len()),
+            Style::default().fg(ACCENT),
+        ),
+        Span::styled("  @ ", Style::default().fg(MUTED)),
+        Span::styled(format!("{addr:#x}"), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("  [{seg_i}/{}]", segs.len().max(1)),
+            Style::default().fg(BYTE),
+        ),
+        Span::styled("  · G goto  [ ] region  Home/End", Style::default().fg(MUTED)),
+    ])
+}
 
+fn hex_row_line(
+    machine: &Machine,
+    addr: u64,
+    bytes: &[DumpByte],
+    marks: &[u8],
+    mark_base: u64,
+) -> Line<'static> {
     let rip = machine.pc();
     let rip_end = rip + machine.last_bytes.len().max(1) as u64;
     let sp = machine.sp();
     let ptr = machine.ptr_size() as u64;
 
-    // Header: address + 16 byte indices with mid gutter + ascii
-    let mut header = vec![Span::styled(format!("{:<12}", "address"), Style::default().fg(MUTED))];
+    let mut spans = vec![
+        Span::styled(format!("{addr:#010x}"), Style::default().fg(MUTED)),
+        Span::raw("  "),
+    ];
+    let mut ascii = String::with_capacity(16);
+    for i in 0..16 {
+        if i == 8 {
+            spans.push(Span::raw("  "));
+        }
+        if i < bytes.len() {
+            let b = &bytes[i];
+            let a = addr + i as u64;
+            let in_rip = a >= rip && a < rip_end;
+            let at_sp = a >= sp && a < sp + ptr;
+            let mark_idx = (a.saturating_sub(mark_base)) as usize;
+            let access = marks
+                .get(mark_idx)
+                .copied()
+                .and_then(MemAccessTint::from_mark);
+            let style = hex_cell_style(b, in_rip, at_sp, access);
+            let cell = if b.ok {
+                format!("{:02x} ", b.value)
+            } else {
+                "?? ".into()
+            };
+            spans.push(Span::styled(cell, style));
+            if b.ok {
+                let c = b.value as char;
+                ascii.push(if c.is_ascii_graphic() || c == ' ' { c } else { '.' });
+            } else {
+                ascii.push('?');
+            }
+        } else {
+            spans.push(Span::raw("   "));
+            ascii.push(' ');
+        }
+    }
+    let mut ascii_spans = vec![Span::styled("  |".to_string(), Style::default().fg(MUTED))];
+    for (i, ch) in ascii.chars().enumerate() {
+        let mark_idx = (addr + i as u64).saturating_sub(mark_base) as usize;
+        let style = marks
+            .get(mark_idx)
+            .copied()
+            .and_then(MemAccessTint::from_mark)
+            .map(access_tint_style)
+            .unwrap_or_else(|| Style::default().fg(MUTED));
+        ascii_spans.push(Span::styled(ch.to_string(), style));
+    }
+    ascii_spans.push(Span::styled("|".to_string(), Style::default().fg(MUTED)));
+    spans.extend(ascii_spans);
+    Line::from(spans)
+}
+
+fn hex_view_lines(machine: &Machine, ui: &UiState, rows: usize) -> Vec<Line<'static>> {
+    let row_bytes = 16usize;
+    // Reserve one row for the column header.
+    let body_rows = rows.saturating_sub(1).max(1);
+
+    let mut header = vec![
+        Span::styled(format!("{:<11}", "address"), Style::default().fg(MUTED)),
+        Span::raw("  "),
+    ];
     for i in 0..16u8 {
         if i == 8 {
-            header.push(Span::styled(" ", Style::default().fg(MUTED)));
+            header.push(Span::styled("  ", Style::default().fg(MUTED)));
         }
         header.push(Span::styled(format!("{i:02x} "), Style::default().fg(MUTED)));
     }
-    header.push(Span::styled("  ascii", Style::default().fg(MUTED)));
+    header.push(Span::styled("   ascii", Style::default().fg(MUTED)));
     let mut lines = vec![Line::from(header)];
 
-    for (addr, bytes) in machine.hex_dump_bytes(start, len) {
-        let mut spans = vec![Span::styled(format!("{addr:#010x}  "), Style::default().fg(MUTED))];
-        let mut ascii = String::with_capacity(16);
-        for i in 0..16 {
-            if i == 8 {
-                spans.push(Span::raw(" "));
-            }
-            if i < bytes.len() {
-                let b = &bytes[i];
-                let a = addr + i as u64;
-                let in_rip = a >= rip && a < rip_end;
-                let at_sp = a >= sp && a < sp + ptr;
-                let style = hex_cell_style(b, in_rip, at_sp);
-                let cell = if b.ok {
-                    format!("{:02x} ", b.value)
-                } else {
-                    "?? ".into()
-                };
-                spans.push(Span::styled(cell, style));
-                if b.ok {
-                    let c = b.value as char;
-                    ascii.push(if c.is_ascii_graphic() || c == ' ' { c } else { '.' });
-                } else {
-                    ascii.push('?');
-                }
-            } else {
-                spans.push(Span::raw("   "));
-                ascii.push(' ');
-            }
+    if matches!(ui.mem_view, MemView::Data) {
+        // Walk *all* mapped segments via a flat byte index (skips VA holes).
+        let segs = machine.mapped_segments();
+        let total: usize = segs.iter().map(|(_, l)| *l as usize).sum();
+        if total == 0 {
+            lines.push(Line::from(Span::styled(
+                " (no mapped regions)",
+                Style::default().fg(MUTED),
+            )));
+            return lines;
         }
-        // ASCII is always exactly 16 columns.
-        spans.push(Span::styled(format!(" |{ascii}|"), Style::default().fg(MUTED)));
-        lines.push(Line::from(spans));
+        let max_scroll = total.saturating_sub(1) / row_bytes;
+        let scroll = ui.mem_scroll.min(max_scroll);
+        let mut flat = scroll * row_bytes;
+        let mut prev_end: Option<u64> = None;
+        let mut emitted = 0usize;
+        while emitted < body_rows && flat < total {
+            let Some(addr) = machine.flat_to_addr(flat) else {
+                break;
+            };
+            if let Some(end) = prev_end {
+                if addr > end {
+                    lines.push(Line::from(Span::styled(
+                        format!("── gap {end:#x} .. {addr:#x} ──"),
+                        Style::default().fg(MUTED),
+                    )));
+                    emitted += 1;
+                    if emitted >= body_rows {
+                        break;
+                    }
+                }
+            }
+            // Stay inside the current segment for this row.
+            let row_len = segs
+                .iter()
+                .find(|&&(s, l)| addr >= s && addr < s + l)
+                .map(|&(s, l)| ((s + l).saturating_sub(addr) as usize).min(16))
+                .unwrap_or(16)
+                .max(1);
+            let dump = machine.hex_dump_bytes(addr, row_len);
+            let (a, bytes) = dump.into_iter().next().unwrap_or((addr, Vec::new()));
+            let marks = machine.trace_access_marks(a, bytes.len());
+            lines.push(hex_row_line(machine, a, &bytes, &marks, a));
+            prev_end = Some(a + bytes.len() as u64);
+            flat = flat.saturating_add(16);
+            emitted += 1;
+        }
+        return lines;
+    }
+
+    // Code view: contiguous mapped code image.
+    let (base, total) = match ui.mem_view {
+        MemView::Code => (machine.code_base(), machine.code_mapped.max(0x1000) as usize),
+        _ => (machine.code_base(), 64),
+    };
+    let scroll_bytes = ui
+        .mem_scroll
+        .saturating_mul(row_bytes)
+        .min(total.saturating_sub(row_bytes));
+    let start = base.saturating_add(scroll_bytes as u64);
+    let len = (body_rows * row_bytes).min(total.saturating_sub(scroll_bytes));
+    let marks = machine.trace_access_marks(start, len);
+    for (addr, bytes) in machine.hex_dump_bytes(start, len) {
+        lines.push(hex_row_line(machine, addr, &bytes, &marks, start));
     }
     lines
 }
@@ -933,12 +1918,13 @@ fn maps_view_lines(machine: &Machine) -> Vec<Line<'static>> {
         Span::styled(format!("{:<6}", "perms"), Style::default().fg(MUTED)),
         Span::styled("notes", Style::default().fg(MUTED)),
     ])];
+    let stack_lo = machine.stack_top().saturating_sub(machine.stack_size_bytes());
     for (start, len, perms) in machine.region_list() {
         let mut notes = Vec::new();
-        if start == CODE_BASE {
+        if start == machine.code_base() || start == CODE_BASE {
             notes.push("code image");
         }
-        if start >= STACK_TOP - STACK_SIZE {
+        if start >= stack_lo {
             notes.push("stack");
         }
         if machine.pc() >= start && machine.pc() < start + len {
@@ -979,19 +1965,29 @@ fn draw_bottom(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
         .iter()
         .map(|e| {
             // Single-column ASCII icons keep the message column aligned.
+            let is_syscall = e.text.starts_with("syscall  ");
             let (icon, color) = if e.text.contains("fault") || e.text.contains("SIGNAL") {
                 ('!', BAD)
-            } else if e.text.contains("syscall") || e.text.contains("write") || e.text.contains("exit") {
+            } else if is_syscall {
                 ('*', ACCENT2)
-            } else if e.text.contains("loaded") {
+            } else if e.text.starts_with("map ") {
+                ('#', ACCENT)
+            } else if e.text.contains("loaded") || e.text.contains("blob ") {
                 ('+', ACCENT)
             } else {
                 ('.', MUTED)
             };
+            let msg_style = if is_syscall {
+                Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD)
+            } else if e.text.contains("fault") || e.text.contains("SIGNAL") {
+                Style::default().fg(BAD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
             Line::from(vec![
                 Span::styled(format!("{icon} "), Style::default().fg(color)),
                 Span::styled(format!("{:>6} ", e.icount), Style::default().fg(MUTED)),
-                Span::styled(e.text.clone(), Style::default().fg(Color::Gray)),
+                Span::styled(e.text.clone(), msg_style),
             ])
         })
         .collect();
@@ -1002,23 +1998,117 @@ fn draw_bottom(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
     };
     frame.render_widget(Paragraph::new(lines).block(panel(title, focused)), cols[0]);
 
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .split(cols[1]);
+
+    let sc_body = match &machine.last_syscall {
+        Some(s) => vec![
+            Line::from(Span::styled(
+                s.clone(),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            )),
+        ],
+        None => vec![Line::from(Span::styled(
+            "waiting for first syscall…",
+            Style::default().fg(MUTED),
+        ))],
+    };
+    frame.render_widget(
+        Paragraph::new(sc_body)
+            .wrap(Wrap { trim: false })
+            .block(panel("last syscall", false)),
+        right[0],
+    );
+
     let used = machine.stack_used();
-    let ratio = (used as f64 / STACK_SIZE as f64).clamp(0.0, 1.0);
+    let stack_sz = machine.stack_size_bytes();
+    let ratio = (used as f64 / stack_sz as f64).clamp(0.0, 1.0);
     let g = Gauge::default()
-        .block(panel("stack depth", false))
+        .block(panel("stack", false))
         .gauge_style(Style::default().fg(RSP_BG).bg(Color::Rgb(25, 35, 50)))
         .ratio(ratio)
         .label(Span::styled(
-            format!("{used} / {STACK_SIZE} B"),
+            format!("{used} / {stack_sz} B"),
             Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
         ))
         .use_unicode(true);
-    frame.render_widget(g, cols[1]);
+    frame.render_widget(g, right[1]);
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
+    if let Some(buf) = ui.goto_line.as_ref() {
+        let cursor = if ui.tick % 2 == 0 { "█" } else { " " };
+        let prompt = Line::from(vec![
+            Span::styled(
+                " goto ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " address › ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{buf}{cursor}"),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  hex VA · Enter jump · Esc cancel",
+                Style::default().fg(MUTED),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(prompt)
+                .alignment(Alignment::Left)
+                .style(Style::default().bg(Color::Rgb(18, 22, 32))),
+            area,
+        );
+        return;
+    }
+    if let Halt::NeedsStdin(n) = machine.halt {
+        let cursor = if ui.tick % 2 == 0 { "█" } else { " " };
+        let prompt = Line::from(vec![
+            Span::styled(
+                " stdin ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT2)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" read(0,…,{n}) › "),
+                Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}{cursor}", ui.stdin_line),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  Enter send · Ctrl-D EOF · Esc quit",
+                Style::default().fg(MUTED),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(prompt)
+                .alignment(Alignment::Left)
+                .style(Style::default().bg(Color::Rgb(18, 22, 32))),
+            area,
+        );
+        return;
+    }
+
     let auto = if ui.auto_step {
-        Span::styled(" AUTO ", Style::default().fg(Color::Black).bg(WARN).add_modifier(Modifier::BOLD))
+        Span::styled(
+            " AUTO · Space pauses ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(WARN)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
         Span::styled(" auto ", Style::default().fg(MUTED))
     };
@@ -1026,15 +2116,20 @@ fn draw_footer(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
         format!(" focus:{} ", ui.focus.label()),
         Style::default().fg(Color::Black).bg(BORDER_HOT).add_modifier(Modifier::BOLD),
     );
+    let (space_label, a_label, r_label) = if ui.auto_step {
+        ("pause", "pause", "run")
+    } else {
+        ("step", "auto", "run")
+    };
     let help = Line::from(vec![
         Span::styled(" Space ", Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::styled("step", Style::default().fg(MUTED)),
+        Span::styled(space_label, Style::default().fg(MUTED)),
         Span::raw(" "),
         Span::styled(" a ", Style::default().fg(Color::Black).bg(WARN).add_modifier(Modifier::BOLD)),
-        Span::styled("auto", Style::default().fg(MUTED)),
+        Span::styled(a_label, Style::default().fg(MUTED)),
         Span::raw(" "),
         Span::styled(" r ", Style::default().fg(Color::Black).bg(OK).add_modifier(Modifier::BOLD)),
-        Span::styled("run", Style::default().fg(MUTED)),
+        Span::styled(r_label, Style::default().fg(MUTED)),
         Span::raw(" "),
         Span::styled(" s ", Style::default().fg(Color::Black).bg(RSP_BG).add_modifier(Modifier::BOLD)),
         Span::styled("mem", Style::default().fg(MUTED)),
@@ -1046,10 +2141,19 @@ fn draw_footer(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
         Span::styled("scroll", Style::default().fg(MUTED)),
         Span::raw(" "),
         Span::styled(" g ", Style::default().fg(Color::Black).bg(ACCENT2).add_modifier(Modifier::BOLD)),
-        Span::styled("goto", Style::default().fg(MUTED)),
+        Span::styled("snap", Style::default().fg(MUTED)),
+        Span::raw(" "),
+        Span::styled(" G ", Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled("addr", Style::default().fg(MUTED)),
         Span::raw(" "),
         Span::styled(" R ", Style::default().fg(Color::Black).bg(Color::Rgb(180, 100, 255)).add_modifier(Modifier::BOLD)),
         Span::styled("reset", Style::default().fg(MUTED)),
+        Span::raw(" "),
+        Span::styled(" t ", Style::default().fg(Color::Black).bg(Color::Rgb(255, 180, 60)).add_modifier(Modifier::BOLD)),
+        Span::styled("timeless", Style::default().fg(MUTED)),
+        Span::raw(" "),
+        Span::styled(" ←→ ", Style::default().fg(Color::Black).bg(Color::Rgb(255, 180, 60))),
+        Span::styled("seek", Style::default().fg(MUTED)),
         Span::raw(" "),
         Span::styled(" q ", Style::default().fg(Color::Black).bg(BAD).add_modifier(Modifier::BOLD)),
         Span::styled("quit", Style::default().fg(MUTED)),
@@ -1062,6 +2166,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, machine: &Machine, ui: &UiState) {
                 Halt::Exited(_) => " done",
                 Halt::Signal(_) => " faulted",
                 Halt::Budget => " budget",
+                Halt::NeedsStdin(_) => " stdin",
             },
             Style::default().fg(MUTED),
         ),

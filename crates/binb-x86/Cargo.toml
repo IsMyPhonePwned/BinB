@@ -6,6 +6,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+autoexamples = false
 
 [dependencies]
 binb-mem.workspace = true
@@ -21,3 +22,11 @@ capi = []
 # pyproject.toml). Operates on `binb_mem.Memory` objects through the C API
 # exported by the `binb_mem` extension, and exports its own Cpu C API.
 python = ["dep:pyo3", "capi", "binb-mem/capi"]
+
+[[example]]
+name = "x86_run_shellcode"
+path = "examples/run_shellcode.rs"
+
+[[example]]
+name = "x86_disasm"
+path = "examples/disasm.rs"

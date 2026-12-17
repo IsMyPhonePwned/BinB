@@ -1,0 +1,17 @@
+# x86-64: write 4×u64 pattern to stack, read them back into rax, exit(0)
+# Good timeless demo — press `t` then `r`, then ← / → to scrub memory ops.
+# cargo run -p binb-tui -- --file crates/binb-tui/examples/memops64.hex
+
+48 83 ec 20             # sub rsp, 32
+48 c7 04 24 2a 00 00 00 # mov qword [rsp], 42
+48 c7 44 24 08 11 00 00 00 # mov qword [rsp+8], 17
+48 c7 44 24 10 63 00 00 00 # mov qword [rsp+16], 99
+48 c7 44 24 18 03 00 00 00 # mov qword [rsp+24], 3
+48 8b 04 24             # mov rax, [rsp]
+48 8b 44 24 08          # mov rax, [rsp+8]
+48 8b 44 24 10          # mov rax, [rsp+16]
+48 8b 44 24 18          # mov rax, [rsp+24]
+48 83 c4 20             # add rsp, 32
+31 ff                   # xor edi, edi
+b8 3c 00 00 00          # mov eax, 60
+0f 05                   # syscall

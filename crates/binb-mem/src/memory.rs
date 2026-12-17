@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use thiserror::Error;
@@ -207,6 +207,32 @@ impl From<MemoryError> for Fault {
     }
 }
 
+impl From<Fault> for MemoryError {
+    fn from(f: Fault) -> Self {
+        match f.kind {
+            FaultKind::NotMapped => match f.access {
+                Access::Read | Access::Fetch => MemoryError::UnmappedRead {
+                    addr: f.addr,
+                    size: 1,
+                },
+                Access::Write => MemoryError::UnmappedWrite {
+                    addr: f.addr,
+                    size: 1,
+                },
+            },
+            FaultKind::Protection | FaultKind::TagCheck => MemoryError::PermissionDenied {
+                addr: f.addr,
+                needed: match f.access {
+                    Access::Write => Perms::WRITE,
+                    Access::Fetch => Perms::EXEC,
+                    Access::Read => Perms::READ,
+                },
+                had: Perms::NONE,
+            },
+        }
+    }
+}
+
 // ── Page ────────────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
@@ -239,6 +265,8 @@ pub struct Memory {
     access_log: Mutex<Vec<MemAccess>>,
     /// Whether memory-access recording is active.
     recording: AtomicBool,
+    /// Guest data R/W ops since the last [`Self::take_access_ops`] (excludes fetch/peek).
+    access_ops: AtomicU64,
     /// Debug watchpoint: log writes to this address range (start, end).
     pub write_watchpoint: Option<(u64, u64)>,
     pub current_rip: u64,
@@ -256,6 +284,7 @@ impl Clone for Memory {
             dirty_code: self.dirty_code.clone(),
             access_log: Mutex::new(self.access_log.lock().unwrap().clone()),
             recording: AtomicBool::new(self.recording.load(Ordering::Relaxed)),
+            access_ops: AtomicU64::new(self.access_ops.load(Ordering::Relaxed)),
             write_watchpoint: self.write_watchpoint,
             current_rip: self.current_rip,
             tags: self.tags.clone(),
@@ -283,6 +312,7 @@ impl Memory {
             dirty_code: Vec::new(),
             access_log: Mutex::new(Vec::new()),
             recording: AtomicBool::new(false),
+            access_ops: AtomicU64::new(0),
             write_watchpoint: None,
             current_rip: 0,
             tags: HashMap::new(),
@@ -355,8 +385,17 @@ impl Memory {
         self.access_log.lock().unwrap().drain(..).collect()
     }
 
+    /// Guest data R/W count since the previous take (instruction fetch / peek excluded).
+    #[inline]
+    pub fn take_access_ops(&self) -> u64 {
+        self.access_ops.swap(0, Ordering::Relaxed)
+    }
+
     #[inline]
     fn log_access_with_data(&self, addr: u64, size: u8, is_write: bool, data: u64) {
+        // Weight writes a bit higher so stores stand out in activity sparklines.
+        let weight = if is_write { 2 } else { 1 };
+        self.access_ops.fetch_add(weight, Ordering::Relaxed);
         if self.recording.load(Ordering::Relaxed) {
             self.access_log.lock().unwrap().push(MemAccess {
                 addr,

@@ -1,0 +1,27 @@
+[package]
+name = "binb-exec"
+description = "Run Linux ELF binaries on BinB (static musl + dynamic glibc via VFS/sysroot)"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+binb-arm64.workspace = true
+binb-elf.workspace = true
+binb-linux.workspace = true
+binb-mem.workspace = true
+binb-x86.workspace = true
+log.workspace = true
+thiserror.workspace = true
+pyo3 = { workspace = true, optional = true }
+
+[features]
+# The `binb_exec` Python extension (maturin).
+python = ["dep:pyo3"]
+
+[dev-dependencies]
+binb-gdb.workspace = true
+env_logger.workspace = true

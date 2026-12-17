@@ -1,4 +1,4 @@
-//! Load a shellcode blob from hex text, raw bytes, or a file / stdin.
+//! Load a shellcode blob or ELF from hex text, raw bytes, or a file / stdin.
 
 use std::fs;
 use std::io::{self, Read};
@@ -6,7 +6,7 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobFormat {
-    /// Auto-detect: hex text if content looks like hex, else raw bytes.
+    /// Auto-detect: ELF magic, else hex text if content looks like hex, else raw bytes.
     Auto,
     /// Only hex digits (and ignored whitespace / `\x` / comments).
     Hex,
@@ -19,6 +19,11 @@ pub struct LoadedBlob {
     pub bytes: Vec<u8>,
     pub source: String,
     pub format: &'static str,
+}
+
+/// True if `data` starts with the ELF magic (`\\x7fELF`).
+pub fn is_elf(data: &[u8]) -> bool {
+    data.len() >= 4 && data[0..4] == [0x7f, b'E', b'L', b'F']
 }
 
 /// Parse hex from free-form text: spaces, commas, `0xNN`, `\xNN`, `#` / `//` comments.
@@ -96,7 +101,9 @@ pub fn decode_bytes(data: &[u8], format: BlobFormat) -> Result<(Vec<u8>, &'stati
             Ok((parse_hex_text(text)?, "hex"))
         }
         BlobFormat::Auto => {
-            if looks_like_hex_text(data) {
+            if is_elf(data) {
+                Ok((data.to_vec(), "elf"))
+            } else if looks_like_hex_text(data) {
                 let text = std::str::from_utf8(data).map_err(|e| e.to_string())?;
                 match parse_hex_text(text) {
                     Ok(bytes) if !bytes.is_empty() => Ok((bytes, "hex")),
@@ -186,5 +193,15 @@ mod tests {
         let (b, fmt) = decode_bytes(&raw, BlobFormat::Auto).unwrap();
         assert_eq!(fmt, "raw");
         assert_eq!(b, raw);
+    }
+
+    #[test]
+    fn auto_detects_elf_magic() {
+        let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1];
+        elf.resize(64, 0);
+        assert!(is_elf(&elf));
+        let (b, fmt) = decode_bytes(&elf, BlobFormat::Auto).unwrap();
+        assert_eq!(fmt, "elf");
+        assert_eq!(b, elf);
     }
 }

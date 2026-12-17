@@ -434,11 +434,11 @@ Type stubs are in [`binb_x86/_binb_x86.pyi`](python/binb_x86/_binb_x86.pyi).
 ## Rust examples
 
 ```sh
-cargo run -p binb-x86 --example run_shellcode              # x86-64 hello-world shellcode
-cargo run -p binb-x86 --example run_shellcode -- --32      # the i386 version (int 0x80)
-cargo run -p binb-x86 --example run_shellcode -- 4831ffb83c0000000f05   # your own bytes
-cargo run -p binb-x86 --example disasm                     # glibc-style SSE code
-cargo run -p binb-x86 --example disasm -- 660f3a63c108 f30fb8c1
+cargo run -p binb-x86 --example x86_run_shellcode              # x86-64 hello-world shellcode
+cargo run -p binb-x86 --example x86_run_shellcode -- --32      # the i386 version (int 0x80)
+cargo run -p binb-x86 --example x86_run_shellcode -- 4831ffb83c0000000f05   # your own bytes
+cargo run -p binb-x86 --example x86_disasm                     # glibc-style SSE code
+cargo run -p binb-x86 --example x86_disasm -- 660f3a63c108 f30fb8c1
 ```
 
 [`run_shellcode`](examples/run_shellcode.rs) runs shellcode under a small

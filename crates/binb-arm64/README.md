@@ -151,17 +151,17 @@ Type stubs are in [`binb_arm64/_binb_arm64.pyi`](python/binb_arm64/_binb_arm64.p
 
 ```sh
 cargo test -p binb-arm64
-cargo run -p binb-arm64 --example run_shellcode
-cargo run -p binb-arm64 --example disasm
-cargo run -p binb-arm64 --example disasm -- a80b80d2 010000d4
-cargo run -p binb-arm64 --example lse_atomics
+cargo run -p binb-arm64 --example arm64_run_shellcode
+cargo run -p binb-arm64 --example arm64_disasm
+cargo run -p binb-arm64 --example arm64_disasm -- a80b80d2 010000d4
+cargo run -p binb-arm64 --example arm64_lse_atomics
 ```
 
 | Example | What it shows |
 | --- | --- |
-| [`run_shellcode`](examples/run_shellcode.rs) | `exit(0)` via `svc #0` |
-| [`disasm`](examples/disasm.rs) | decoder dump of hex bytes |
-| [`lse_atomics`](examples/lse_atomics.rs) | `ldadd` with llvm-mc encoding |
+| [`arm64_run_shellcode`](examples/run_shellcode.rs) | `exit(0)` via `svc #0` |
+| [`arm64_disasm`](examples/disasm.rs) | decoder dump of hex bytes |
+| [`arm64_lse_atomics`](examples/lse_atomics.rs) | `ldadd` with llvm-mc encoding |
 
 ## Layout
 

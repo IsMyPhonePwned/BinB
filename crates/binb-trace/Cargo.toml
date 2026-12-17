@@ -1,0 +1,22 @@
+[package]
+name = "binb-trace"
+description = "Timeless debugger: ring-buffer execution trace recording, search, and seek helpers"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+binb-mem.workspace = true
+serde_json.workspace = true
+pyo3 = { workspace = true, optional = true }
+
+[features]
+# The `binb_trace` Python extension (maturin).
+python = ["dep:pyo3"]
+
+[[example]]
+name = "record_and_seek"
+path = "examples/record_and_seek.rs"

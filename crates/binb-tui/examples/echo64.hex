@@ -1,0 +1,19 @@
+# x86-64: read(0, buf, 64) → write(1, buf, n) → exit(0)
+# Load with: cargo run -p binb-tui -- --file crates/binb-tui/examples/echo64.hex
+# Press `r` to run until the read; type a line and Enter (Ctrl-D = EOF).
+# Or preload: --stdin 'hello'
+
+48 83 ec 40             # sub rsp, 64
+31 c0                   # xor eax, eax     ; SYS_read
+31 ff                   # xor edi, edi     ; fd 0
+48 89 e6                # mov rsi, rsp
+ba 40 00 00 00          # mov edx, 64
+0f 05                   # syscall
+48 89 c2                # mov rdx, rax     ; n = bytes read
+b8 01 00 00 00          # mov eax, 1       ; SYS_write
+bf 01 00 00 00          # mov edi, 1
+48 89 e6                # mov rsi, rsp
+0f 05                   # syscall
+31 ff                   # xor edi, edi
+b8 3c 00 00 00          # mov eax, 60      ; SYS_exit
+0f 05                   # syscall

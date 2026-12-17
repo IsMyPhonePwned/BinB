@@ -1,0 +1,19 @@
+# AArch64: read(0, buf, 64) → write(1, buf, n) → exit(0)
+# Load with: cargo run -p binb-tui -- --arch arm64 --file crates/binb-tui/examples/echo_arm64.hex
+# Press `r` to run until the read; type a line and Enter (Ctrl-D = EOF).
+# Or preload: --stdin 'hello'
+
+ff 03 01 d1             # sub  sp, sp, #64
+00 00 80 d2             # mov  x0, #0      ; fd 0
+e1 03 00 91             # mov  x1, sp
+02 08 80 d2             # movz x2, #64
+e8 07 80 d2             # movz x8, #63     ; SYS_read
+01 00 00 d4             # svc  #0
+e2 03 00 aa             # mov  x2, x0      ; n = bytes read
+20 00 80 d2             # mov  x0, #1      ; fd 1
+e1 03 00 91             # mov  x1, sp
+08 08 80 d2             # movz x8, #64     ; SYS_write
+01 00 00 d4             # svc  #0
+00 00 80 d2             # mov  x0, #0
+a8 0b 80 d2             # movz x8, #93     ; SYS_exit
+01 00 00 d4             # svc  #0

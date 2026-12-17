@@ -1,0 +1,24 @@
+[package]
+name = "binb-gdb"
+description = "GDB Remote Serial Protocol stub for BinB machines (registers, memory, breakpoints, step/continue)"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+binb-arm64.workspace = true
+binb-elf.workspace = true
+binb-exec.workspace = true
+binb-x86.workspace = true
+log.workspace = true
+pyo3 = { workspace = true, optional = true }
+
+[features]
+# The `binb_gdb` Python extension (maturin).
+python = ["dep:pyo3"]
+
+[dev-dependencies]
+env_logger.workspace = true

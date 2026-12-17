@@ -5,6 +5,10 @@ members = [
     "crates/binb-x86",
     "crates/binb-arm64",
     "crates/binb-linux",
+    "crates/binb-elf",
+    "crates/binb-exec",
+    "crates/binb-trace",
+    "crates/binb-gdb",
     "crates/binb-tui",
 ]
 
@@ -22,6 +26,10 @@ binb-x86 = { path = "crates/binb-x86" }
 binb-arm64 = { path = "crates/binb-arm64" }
 binb-tui = { path = "crates/binb-tui" }
 binb-linux = { path = "crates/binb-linux" }
+binb-elf = { path = "crates/binb-elf" }
+binb-exec = { path = "crates/binb-exec" }
+binb-trace = { path = "crates/binb-trace" }
+binb-gdb = { path = "crates/binb-gdb" }
 binb-difftest = { path = "crates/binb-difftest" }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "intel", "instr_info", "op_code_info"] }
 rustc_apfloat = "0.2"

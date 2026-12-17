@@ -14,10 +14,11 @@ pub(crate) fn try_exec(
     insn: u32,
     pc: u64,
 ) -> Option<Result<StepOut, Exception>> {
-    // STG / STZG / LDG family in ldst space — bits[29:24]==011001 style
-    // IRG: 1001 1011 001 Rn 0 0 0 1 0 0 0 0 0 1 Rm? Rd — simplify via known masks
-    if bits(insn, 31, 21) == 0b1_0011_0110_01 {
-        return Some(exec_irg_addg(cpu, insn, pc));
+    // IRG (FEAT_MTE): Data-processing (2 source)
+    //   31:21 = 10011010110, 15:10 = 000100  (base 0x9AC01000)
+    // Must NOT match SMADDL/SMULL (31:21 = 10011011001).
+    if bits(insn, 31, 21) == 0b1_0011_0101_10 && bits(insn, 15, 10) == 0b000100 {
+        return Some(exec_irg(cpu, insn, pc));
     }
     // LDG Xt, [Xn] — 1101 1001 0110 0000 0000 00 Rn Rt
     if bits(insn, 31, 22) == 0b1101_1001_01 && bits(insn, 21, 10) == 0b10_0000_0000_00 {
@@ -30,15 +31,15 @@ pub(crate) fn try_exec(
     None
 }
 
-fn exec_irg_addg(cpu: &mut Cpu, insn: u32, _pc: u64) -> Result<StepOut, Exception> {
-    // Soft IRG: insert random tag from mte_seed into Rd based on Rn address
+fn exec_irg(cpu: &mut Cpu, insn: u32, _pc: u64) -> Result<StepOut, Exception> {
+    // Soft IRG: insert random tag from mte_seed into Rd based on Rn address.
     let rn = bits(insn, 9, 5);
     let rd = bits(insn, 4, 0);
-    let base = read_sp_or_xreg(cpu, rn) & !0x0F00_0000_0000_0000;
+    let base = read_sp_or_xreg(cpu, rn);
     cpu.mte_seed = cpu.mte_seed.wrapping_mul(0x9E37_79B9).wrapping_add(1);
     let tag = (cpu.mte_seed & 0xF) as u64;
     let tagged = (base & !(0xFu64 << 56)) | (tag << 56);
-    write_xreg(cpu, rd, tagged);
+    write_sp_or_xreg(cpu, rd, tagged);
     Ok(StepOut::default())
 }
 

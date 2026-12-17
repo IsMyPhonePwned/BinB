@@ -1,18 +1,34 @@
 [package]
 name = "binb-linux"
-description = "Minimal Linux user-mode layer for BinB (syscall stub; ELF/VFS later)"
+description = "Linux user-mode process model and syscall layer for BinB"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+autoexamples = false
 
 [dependencies]
 binb-mem.workspace = true
 binb-x86.workspace = true
+binb-arm64.workspace = true
+log.workspace = true
+serde_json.workspace = true
 pyo3 = { workspace = true, optional = true }
 
 [features]
 # The `binb_linux` Python extension (maturin). Needs Cpu + Memory C APIs.
 python = ["dep:pyo3", "binb-mem/capi", "binb-x86/capi"]
+
+[[example]]
+name = "linux_run_shellcode"
+path = "examples/run_shellcode.rs"
+
+[[example]]
+name = "linux_all_syscalls"
+path = "examples/all_syscalls.rs"
+
+[[example]]
+name = "linux_process_tour"
+path = "examples/process_tour.rs"

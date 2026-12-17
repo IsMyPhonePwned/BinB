@@ -13,8 +13,10 @@ name = "binb-tui"
 path = "src/main.rs"
 
 [dependencies]
+binb-elf.workspace = true
 binb-linux.workspace = true
 binb-mem.workspace = true
+binb-trace.workspace = true
 binb-x86.workspace = true
 binb-arm64.workspace = true
 clap.workspace = true
